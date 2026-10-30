@@ -469,7 +469,7 @@ NONE_COLOR = '#4D4D4D'
 #: (the old 'all', never picked, is left out)
 PAPER_NETS = (('none', 'No augmentation', NONE_COLOR, 'o'),
               ('average_sampling-min1', 'Transient sampling', BEST_SINGLE_COLOR, 's'))
-ALL_BEST = ('all-best', 'All augmentations', AUGMENTRUM, 'o')
+ALL_BEST = ('all-full', 'All augmentations', AUGMENTRUM, 'o')
 FEATURED = 'average_sampling-min1'            # the network whose errors pick the example fits
 #: the main paper's conditions (the user's selection, 2026-09-30), grouped by what they model,
 #: each with its label, colour and marker: one cool hue per group (the tools are warm), darker
@@ -478,7 +478,7 @@ MAIN_GROUPS = (
     ('Sampling and noise', (('average_sampling-min1', 'Transients', '#00665E', 'o'),
                             ('coil_sampling-min1', 'Coils', '#009988', 's'),
                             ('noise-snr15', 'Noise', '#5DBFB3', '^'))),
-    ('Frequency, phase and lineshape', (('phase_shift-x4', 'Phase shift', '#221A6E', 'o'),
+    ('Frequency, phase and lineshape', (('phase-both-x4', 'Phase shift', '#221A6E', 'o'),
                                         ('eddy_current-x2', 'Eddy currents', '#4B3FA0', 's'),
                                         ('broadening-voigt-x4', 'Voigt broadening', '#7F75C4',
                                          '^'),
@@ -499,13 +499,6 @@ PAPER_TOOLS = (('fsl_default', 'FSL-MRS', '#EE7733', 's'),
 COL1, COL2 = 3.42, 6.92                      # MRM single and double column (inches)
 DASH = (0, (3.5, 2))
 PAPER_TOTALS = ('tNAA', 'tCho', 'Glx', 'mI')
-#: the stage B conditions, grouped by module family, in words (n×: n times the in-vivo range)
-FAMILIES = {'coil_sampling': 'Sampling', 'average_sampling': 'Sampling', 'noise': 'Noise',
-            'line_broadening': 'Line broadening', 'frequency_shift': 'Frequency shift',
-            'phase_shift': 'Phase shift', 'macromolecules': 'Macromolecules',
-            'residual_water': 'Residual water', 'baseline': 'Baseline',
-            'artificial_peaks': 'Artificial peaks', 'eddy_current': 'Eddy currents',
-            'spurious_echoes': 'Spurious echoes', 'apodization': 'Truncation'}
 SHORT = {
     'none': 'No augmentation', 'all': 'All, in-vivo ranges', 'all-best': 'All augmentations',
     'sampling-best': 'Coils + transients',
@@ -516,6 +509,7 @@ SHORT = {
     'spurious_echoes-replica-amp0p2': 'Delayed replica (≤ 0.2)',
     'baseline-bspline-x2': 'B-spline (2×)', 'baseline-randomwalk-x2': 'Random walk (2×)',
     'baseline-polynomial-x2': 'Polynomial (2×)', 'phase_shift-x4': 'Zero and first order (4×)',
+    'phase-both-x4': 'Zero and first order (4×)',
     'eddy_current-x2': 'Synthetic (2×)', 'broadening-voigt-x4': 'Voigt (4×)',
     'broadening-voigt-narrowing-x4': 'Voigt with narrowing (4×)',
     'broadening-gaussian-x4': 'Gaussian (4×)', 'broadening-lorentzian-x4': 'Lorentzian (4×)',
@@ -604,148 +598,20 @@ def side_labels(ax, items, x, gap, x_from=None):
                     color=color, lw=0.6, clip_on=False, zorder=2)
 
 
-def top_labels(ax, items, gap):
-    """Labels (x, text, colour) above the axes at data x; neighbours closer than *gap* stacked."""
-    level, prev = 0, None
-    for x, text, color in sorted(items):
-        level = level + 1 if prev is not None and x - prev < gap else 0
-        ax.annotate(text, (x, 1.0), xycoords=('data', 'axes fraction'), xytext=(0, 2 + 9 * level),
-                    textcoords='offset points', ha='center', va='bottom', color=color)
-        prev = x
-
-
-def paper_accuracy(R, metric, ylabel, name):
-    """
-    A score against the in-vivo training subjects for every main-paper condition in one plot
-    (colour by group, marker by condition), no augmentation grey, the tools dashed.
-    """
-    plt = paper_style()
-    ns = list(range(1, 9))
-    fig, ax = plt.subplots(figsize=(COL2 + 0.75, 3.4))            # with the labels: 6.9 in
-    fig.subplots_adjust(right=0.78)
-    items = []
-    for m, text, color, _ in PAPER_TOOLS:
-        y = tool_score(R, m, metric)
-        ax.axhline(y, xmax=0.96, color=color, lw=1.2, ls=DASH, zorder=1)
-        items.append((y, text, color))
-    lines = [('none', 'No augmentation', NONE_COLOR, 'o')] + [
-        x for _, members in MAIN_GROUPS for x in members]
-    for cond, text, color, marker in lines:
-        y = [stored(R, cond, n)[metric] for n in ns]
-        ax.plot(ns, y, '-', marker=marker, color=color, ms=3.6, lw=1.3, mec='white', mew=0.4,
-                zorder=3)
-        items.append((y[-1], text, color))
-    lo, hi = ax.get_ylim()
-    side_labels(ax, items, 8.75, 0.05 * (hi - lo), x_from=8.15)
-    ax.set_xlim(0.7, 8.3)
-    ax.set_xticks(ns)
-    ax.set_xlabel('In-vivo training subjects')
-    ax.set_ylabel(ylabel)
-    grid(ax, 'y')
-    save(fig, R.args.out, name)
-    plt.close(fig)
-
-
-def screen_groups():
-    """[(family, [conditions])] of stage B at the picked strengths: combinations, then families."""
-    with open(os.path.join(S.SCREEN, 'picks.json')) as f:
-        picks = json.load(f)
-    groups = {'Combinations': ['all-best', 'sampling-best']}
-    for p in picks.values():
-        groups.setdefault(FAMILIES[p['family']], []).append(p['name'])
-    return list(groups.items())
-
-
-def screen_order(R, metric='mosae'):
-    """screen_groups(), families and their members ordered by the mean over 1-8 subjects."""
-    sign = 1 if metric == 'mosae' else -1
-    mean = lambda c: sign * np.mean([stored(R, c, n)[metric] for n in range(1, 9)])
-    groups = [(g, sorted(m, key=mean)) for g, m in screen_groups()]
-    return sorted(groups, key=lambda g: mean(g[1][0]))
-
-
-def full_name(cond):
-    """A stage-B condition in words, with its module family."""
-    for family, members in screen_groups():
-        if cond in members and family != 'Combinations':
-            first, rest = SHORT[cond].split(' ', 1)
-            proper = first.rstrip(',') in ('Voigt', 'Lorentzian', 'Gaussian', 'Turco', 'B-spline',
-                                           'SNR')
-            return f"{family}: {first if proper else first.lower()} {rest}"
-    return SHORT[cond]
-
-
-def paper_screen(R, metric, xlabel, name, groups=None, width=COL2 - 0.6):
-    """
-    Every stage-B condition: the mean over 1-8 training subjects (dot) and the range (bar),
-    grouped by module family, families and rows ordered by their best; the tools dashed.
-    """
-    plt = paper_style()
-    colors, names = {}, dict(SHORT)
-    if groups is None:
-        groups = screen_order(R, metric)
-    else:                                         # [(title, [(cond, label, colour, marker)])]
-        colors = {c: col for _, m in groups for c, _, col, _ in m}
-        names |= {c: f'{text} ({SHORT[c].split("(")[-1]}' if '(' in SHORT[c]
-                  else f'{text} ({SHORT[c]})' for _, m in groups for c, text, _, _ in m}
-        groups = [(g, [c for c, _, _, _ in m]) for g, m in groups]
-    groups = [('', ['none'])] + groups
-    val = {c: np.array([stored(R, c, n)[metric] for n in range(1, 9)])
-           for _, m in groups for c in m}
-    rows = sum(len(m) + 1 for _, m in groups)
-    fig, ax = plt.subplots(figsize=(width, 0.15 * rows + 0.95))    # the labels hang ~1.5 in out
-    ypos, labels, y = [], [], 0.0
-    for head, members in groups:
-        if head:
-            ax.text(0.01, y, head, transform=ax.get_yaxis_transform(), ha='left', va='center',
-                    fontweight='bold', zorder=5,
-                    bbox=dict(facecolor='white', edgecolor='none', pad=0.8))
-            y += 1
-        for c in members:
-            v, color = val[c], colors.get(c, INK)
-            ax.plot([v.min(), v.max()], [y, y], color=color, lw=1.2, alpha=0.45,
-                    solid_capstyle='round', zorder=2)
-            ax.plot(v.mean(), y, 'o', color=color, ms=4, mec='white', mew=0.4, zorder=3)
-            ypos.append(y)
-            labels.append(names[c])
-            y += 1
-        y += 0.4
-    items = []
-    for m, text, color, _ in PAPER_TOOLS:
-        x = tool_score(R, m, metric)
-        ax.axvline(x, color=color, lw=1.2, ls=DASH, zorder=1)
-        items.append((x, text, color))
-    ax.axvline(val['none'].mean(), color=NONE_COLOR, lw=0.8, alpha=0.5, zorder=1)
-    lo, hi = ax.get_xlim()
-    top_labels(ax, items, 0.16 * (hi - lo))
-    ax.set_yticks(ypos)
-    ax.set_yticklabels(labels)
-    ax.set_ylim(y - 0.4, -0.7)
-    ax.tick_params(axis='y', length=0)
-    ax.spines['left'].set_visible(False)
-    ax.set_xlabel(xlabel)
-    grid(ax, 'x')
-    save(fig, R.args.out, name)
-    plt.close(fig)
-
-
 def family_panels(R, draw, xlabel, ylabel, name, label_x, band=None, xlog=False, ylim=None,
-                  xlim=None, xticks=None, note=None, groups=None):
+                  xlim=None, xticks=None, note=None, *, groups):
     """
-    One panel per module family, every stage-B condition in it, labelled at the line ends:
+    One panel per module family, every condition in it, labelled at the line ends:
     draw(ax, cond, colour, marker) -> the line's last y, for no augmentation (grey) and each
-    variant; *band* (lo, hi) shaded: the tools' range.
+    condition of *groups* [(title, [(cond, label, colour, marker)])]; *band* (lo, hi) shaded:
+    the tools' range.
     """
     from matplotlib.patches import Patch
     from matplotlib.lines import Line2D
     plt = paper_style()
-    styled = groups is not None               # [(title, [(cond, label, colour, marker)])]
-    if not styled:
-        groups = [(g, [(c, TERSE[c], *st) for c, st in zip(m, VARIANT_STYLE)])
-                  for g, m in screen_order(R)]
     cols = 3
-    rows = -(-(len(groups) + (0 if styled else 1)) // cols)
-    fig, axes = plt.subplots(rows, cols, figsize=(COL2, 1.4 * rows + (0.45 if styled else 0.1)),
+    rows = -(-len(groups) // cols)
+    fig, axes = plt.subplots(rows, cols, figsize=(COL2, 1.4 * rows + 0.45),
                              sharex=True, sharey=True, squeeze=False)
     flat = axes.ravel()
     if xlog:
@@ -772,13 +638,8 @@ def family_panels(R, draw, xlabel, ylabel, name, label_x, band=None, xlog=False,
     handles = [Line2D([], [], color=NONE_COLOR, lw=1.1, label='No augmentation (every panel)')]
     if band is not None:
         handles.append(Patch(color=TOOL_BAND, label='FSL-MRS, LCModel, Osprey (range)'))
-    if styled:
-        fig.legend(handles=handles, loc='upper center', ncol=2, bbox_to_anchor=(0.5, 1.0),
-                   title=note, title_fontsize=7)
-    else:
-        key = flat[-1]                            # the last slot, clear of the labels
-        key.axis('off')
-        key.legend(handles=handles, loc='center', fontsize=7, title=note, title_fontsize=7)
+    fig.legend(handles=handles, loc='upper center', ncol=2, bbox_to_anchor=(0.5, 1.0),
+               title=note, title_fontsize=7)
     for i, ax in enumerate(flat):
         if i >= len(groups):
             ax.axis('off')
@@ -787,23 +648,9 @@ def family_panels(R, draw, xlabel, ylabel, name, label_x, band=None, xlog=False,
             ax.set_xlabel(xlabel)
     for ax in axes[:, 0]:
         ax.set_ylabel(ylabel)
-    fig.tight_layout(rect=(0, 0, 1, 0.9 if styled else 1), h_pad=0.7, w_pad=0.3)
+    fig.tight_layout(rect=(0, 0, 1, 0.9), h_pad=0.7, w_pad=0.3)
     save(fig, R.args.out, name)
     plt.close(fig)
-
-
-def paper_families(R, metric, ylabel, name, groups=None):
-    """The score against the training subjects for every stage-B condition, one panel per family."""
-    ns = list(range(1, 9))
-
-    def draw(ax, c, color, marker):
-        y = [stored(R, c, n)[metric] for n in ns]
-        ax.plot(ns, y, '-', marker=marker, color=color, ms=3, lw=1.1, mec='white', mew=0.3,
-                zorder=3)
-        return y[-1]
-    tools = [tool_score(R, m, metric) for m, *_ in PAPER_TOOLS]
-    family_panels(R, draw, 'In-vivo training subjects', ylabel, name, 8.5,
-                  band=(min(tools), max(tools)), xticks=ns, groups=groups)
 
 
 def paper_series(R, n):
@@ -812,11 +659,12 @@ def paper_series(R, n):
             + [(text, R.net(c, n), color, mk, True) for c, text, color, mk in PAPER_NETS])
 
 
-def paper_metabolite_grid(R, n, metric, name, conds=None):
+def paper_metabolite_grid(R, n, metric, name, conds, names):
     """
     Every stage-B condition (rows, as in the screen figure) and tool per metabolite (columns, by
-    mean concentration) at *n* subjects: the value in the cell, the colour its difference from
-    the best of the three tools on that metabolite (blue better, red worse; Tol's BuRd).
+    mean concentration) at *n* subjects, mean over the folds: the value in the cell, the colour
+    its difference from the best of the three tools on that metabolite (blue better, red worse;
+    Tol's BuRd); *names* the rows' labels.
     """
     from matplotlib.colors import LinearSegmentedColormap
     plt = paper_style()
@@ -825,9 +673,10 @@ def paper_metabolite_grid(R, n, metric, name, conds=None):
             if ts.names[i] not in S.MM_NAMES]
     tools = {text: S.concentration_metrics(R.tool(m), ts.concentrations, ts.names)
              for m, text, _, _ in PAPER_TOOLS}
-    conds = ['none'] + (conds or [c for _, m in screen_order(R) for c in m])
+    conds = ['none'] + conds
     rows = [(t, [tools[t][f'{metric}_{m}'] for m in mets]) for t in tools]
-    rows += [(full_name(c), [stored(R, c, n)[f'{metric}_{m}'] for m in mets]) for c in conds]
+    rows += [(names[c], [fold_scores(R, c, n, f'{metric}_{m}').mean() for m in mets])
+             for c in conds]
     v = np.array([r[1] for r in rows])
     best = v[:len(tools)].min(0) if metric == 'mosae' else v[:len(tools)].max(0)
     diff = (np.log2(v / best) if metric == 'mosae' else best - v)
@@ -853,7 +702,7 @@ def paper_metabolite_grid(R, n, metric, name, conds=None):
     for sp in ax.spines.values():
         sp.set_visible(False)
     what = 'MOSAE' if metric == 'mosae' else "Lin's CCC"
-    ax.set_xlabel(f'{what} per metabolite, networks at {subjects(n)}\n'
+    ax.set_xlabel(f'{what} per metabolite, networks at {subjects(n)} (mean over the folds)\n'
                   'colour: against the best tool (blue better, red worse)')
     save(fig, R.args.out, name)
     plt.close(fig)
@@ -971,49 +820,6 @@ def paper_fits(R, n, name, percentiles=(10, 50, 90)):
     plt.close(fig)
 
 
-def paper_grid(R, metric, label_, name, conds=None):
-    """Every condition (rows, by mean over n) x training subjects; the tools on the colour bar."""
-    from matplotlib.colors import LinearSegmentedColormap
-    plt = paper_style()
-    ns = list(range(1, 9))
-    conds = ['none'] + (conds or [c for _, m in screen_groups() for c in m])
-    val = {c: [stored(R, c, n)[metric] for n in ns] for c in conds}
-    low = metric == 'mosae'
-    conds.sort(key=lambda c: np.mean(val[c]) * (1 if low else -1))
-    tools = {text: tool_score(R, m, metric) for m, text, _, _ in PAPER_TOOLS}
-    v = np.array([val[c] for c in conds])
-    lo, hi = min(v.min(), *tools.values()), max(v.max(), *tools.values())
-    ramp = ['#FFFFFF', '#CDEBE7', '#7FC8BE', AUGMENTRUM]
-    cmap = LinearSegmentedColormap.from_list('', ramp[::-1] if low else ramp)
-    fig, ax = plt.subplots(figsize=(COL2 - 2.12, 0.17 * len(conds) + 0.75))
-    im = ax.imshow(v, cmap=cmap, vmin=lo, vmax=hi, aspect='auto')
-    for i in range(len(conds)):
-        for j in range(len(ns)):
-            dark = (hi - v[i, j] if low else v[i, j] - lo) > 0.8 * (hi - lo)
-            ax.text(j, i, f'{v[i, j]:.3f}', ha='center', va='center', fontsize=6.5,
-                    color='white' if dark else INK)
-    ax.set_xticks(range(len(ns)))
-    ax.set_xticklabels(ns)
-    ax.xaxis.tick_top()
-    ax.xaxis.set_label_position('top')
-    ax.set_xlabel('In-vivo training subjects')
-    ax.set_yticks(range(len(conds)))
-    ax.set_yticklabels([full_name(c) for c in conds])
-    ax.tick_params(length=0)
-    for sp in ax.spines.values():
-        sp.set_visible(False)
-    cb = fig.colorbar(im, ax=ax, fraction=0.03, pad=0.02)
-    cb.outline.set_visible(False)
-    cb.set_ticks(list(tools.values()), labels=[])
-    cb.ax.tick_params(length=3, width=0.8)
-    items = sorted((y, f'{t} {y:.3f}') for t, y in tools.items())
-    for (_, text), y in zip(items, spread_labels([y for y, _ in items], 0.075 * (hi - lo))):
-        cb.ax.text(1.6, y, text, transform=cb.ax.get_yaxis_transform(), va='center')
-    cb.set_label(label_, labelpad=62)
-    save(fig, R.args.out, name)
-    plt.close(fig)
-
-
 def paper_ladders(R, name):
     """Stage A: every variant's strength ladder, selection-set MOSAE at 1 and 8 subjects."""
     import re
@@ -1063,32 +869,6 @@ def paper_ladders(R, name):
     fig.tight_layout(rect=(0, 0, 1, 0.97), h_pad=0.9, w_pad=0.5)
     save(fig, R.args.out, name)
     plt.close(fig)
-
-
-def paper_convergence(R, n, name, bins=60):
-    """Selection-set MOSAE over training at *n* subjects (median per log-spaced bin), every
-    stage-B condition, one panel per family."""
-    import pandas as pd
-    curves = {}
-
-    def curve(c):
-        if c not in curves:
-            d = pd.read_csv(os.path.join(R.run_dir(c, n), 'curve.csv')).dropna(subset=['sel_mosae'])
-            b = np.digitize(d.step, np.geomspace(d.step.min(), d.step.max() + 1, bins))
-            curves[c] = d.groupby(b).agg(step=('step', 'median'), y=('sel_mosae', 'median'))
-        return curves[c]
-
-    def draw(ax, c, color, marker):
-        g = curve(c)
-        ax.plot(g.step, g.y, color=color, lw=1.1, zorder=3)
-        return g.y.iloc[-1]
-    tails = [curve(c).y[curve(c).step > 3e5] for c in
-             ['none'] + [c for _, m in screen_groups() for c in m]]
-    lo = min(curve(c).y.min() for c in ['none'] + [c for _, m in screen_groups() for c in m])
-    hi = max(t.max() for t in tails)
-    family_panels(R, draw, 'Training steps', 'Selection MOSAE', name, 1.4e6, xlog=True,
-                  xlim=(1e3, 1e6), note=f'Networks trained on {subjects(n)}',
-                  ylim=(lo - 0.04 * (hi - lo), hi + 0.04 * (hi - lo)))
 
 
 def paper_binned(R, x, xlabel, name, ns=(1, 8), bins=6):
@@ -1232,7 +1012,7 @@ def paper_augmentations(R, name, stem='sub-01_acq-01_vapor7_metab_PFL', draws=6)
     rows = -(-len(panels) // cols)
     fig, axes = plt.subplots(rows, cols, figsize=(COL2, 1.55 * rows + 0.35), sharex=True)
     for ax, (cond, text, color, _) in zip(axes.ravel(), panels):
-        S.register_augment(os.path.join(S.SCREEN, 'B', 'specs', f'{cond}.json'))
+        S.register_augment(os.path.join(R.args.exp, 'specs', f'{cond}.json'))
         ax.plot(ppm, ref, color=REF, lw=2.2, zorder=1)
         for k in range(draws):
             ax.plot(ppm, spectrum(cond, 100 + k), color=color, lw=0.6, alpha=0.8, zorder=2)
@@ -1286,75 +1066,17 @@ def paper_distributions(R, n, name):
     plt.close(fig)
 
 
-def paper_gain(R, name):
-    """
-    What each main-paper condition gains over no augmentation at the same number of training
-    subjects: MOSAE in percent (left, lower is better) and mean CCC (right, higher is better);
-    open circle 1 subject, filled 8, the bar the range over 1-8.
-    """
-    from matplotlib.lines import Line2D
-    plt = paper_style()
-    ns = range(1, 9)
-    rows, y, ypos = [], 0.0, {}
-    for group, members in MAIN_GROUPS:
-        rows.append((y, group))
-        y += 1
-        for c, text, color, marker in members:
-            ypos[c] = (y, text, color)
-            y += 1
-        y += 0.35
-    fig, axes = plt.subplots(1, 2, figsize=(COL2, 0.2 * y + 0.75), sharey=True)
-    for ax, metric, xlabel, change in (
-            (axes[0], 'mosae', 'MOSAE against no augmentation [%]',
-             lambda v, b: 100 * (v - b) / b),
-            (axes[1], 'ccc_mean', "Mean CCC against no augmentation",
-             lambda v, b: v - b)):
-        base = np.array([stored(R, 'none', n)[metric] for n in ns])
-        for c, (yy, _, color) in ypos.items():
-            d = change(np.array([stored(R, c, n)[metric] for n in ns]), base)
-            ax.plot([d.min(), d.max()], [yy, yy], color=color, lw=3.2, alpha=0.25,
-                    solid_capstyle='round', zorder=2)
-            ax.plot(d[0], yy, 'o', color=color, mfc='white', mew=1.1, ms=4.2, zorder=3)
-            ax.plot(d[-1], yy, 'o', color=color, ms=4.2, mec='white', mew=0.4, zorder=4)
-        ax.axvline(0, color=NONE_COLOR, lw=0.9, zorder=1)
-        ax.set_xlabel(xlabel)
-        grid(ax, 'x')
-    for yy, group in rows:
-        axes[0].text(0.0, yy, group, transform=axes[0].get_yaxis_transform(), ha='left',
-                     va='center', fontweight='bold')
-    axes[0].set_yticks([v[0] for v in ypos.values()])
-    axes[0].set_yticklabels([v[1] for v in ypos.values()])
-    for tick, (_, _, color) in zip(axes[0].get_yticklabels(), ypos.values()):
-        tick.set_color(color)
-    axes[0].set_ylim(y - 0.2, -0.7)
-    for ax in axes:
-        ax.tick_params(axis='y', length=0)
-        ax.spines['left'].set_visible(False)
-    axes[0].legend(handles=[
-        Line2D([], [], ls='none', marker='o', mfc='white', color=INK, mew=1.1, ms=4.2,
-               label=subjects(1)),
-        Line2D([], [], ls='none', marker='o', color=INK, ms=4.2, label=subjects(8)),
-        Line2D([], [], color=INK, lw=3.2, alpha=0.25, label='Range over 1–8')],
-        loc='lower left', ncol=3, bbox_to_anchor=(0.0, 1.0), handletextpad=0.2,
-        columnspacing=1.0)
-    fig.tight_layout(w_pad=1.5)
-    save(fig, R.args.out, name)
-    plt.close(fig)
-
-
 def paper_selection_check(R, name):
-    """Model selection: every stage-B run's selection-set MOSAE (what picks its checkpoint and
-    the screen's strengths) against its test MOSAE; Pearson r and Spearman rho."""
+    """Model selection: every run's selection-set MOSAE (what picks its checkpoint and the
+    screen's strengths) against its test MOSAE; Pearson r and Spearman rho."""
     from scipy.stats import spearmanr
     plt = paper_style()
-    conds = ['none'] + [c for _, m in screen_groups() for c in m]
     x, y = [], []
-    for c in conds:
-        for n in range(1, 9):
-            with open(os.path.join(R.run_dir(c, n), 'result.json')) as f:
-                r = json.load(f)
-            x.append(r['selected_mosae'])
-            y.append(r['test'][R.args.weights]['mosae'])
+    for key in R.runs():
+        with open(os.path.join(R.run_dir(*key), 'result.json')) as f:
+            r = json.load(f)
+        x.append(r['selected_mosae'])
+        y.append(r['test'][R.args.weights]['mosae'])
     x, y = np.array(x), np.array(y)
     fig, ax = plt.subplots(figsize=(4.4, 4.0))
     ax.scatter(x, y, s=9, color=AUGMENTRUM, alpha=0.6, lw=0, zorder=3)
@@ -1369,53 +1091,6 @@ def paper_selection_check(R, name):
     grid(ax)
     save(fig, R.args.out, name)
     plt.close(fig)
-
-
-def fig_paper(R):
-    """Every figure of the paper: <out>/main (the selected conditions) and <out>/appendix (all)."""
-    out = R.args.out
-    R.args.out = os.path.join(out, 'main')
-    paper_accuracy(R, 'mosae', 'MOSAE', 'fig_accuracy_mosae')
-    paper_accuracy(R, 'ccc_mean', "Lin's CCC, mean over metabolites", 'fig_accuracy_ccc')
-    paper_gain(R, 'fig_gain')
-    paper_screen(R, 'mosae', 'MOSAE (dot: mean over 1–8 subjects; bar: range)', 'fig_screen_mosae',
-                 groups=MAIN_GROUPS)
-    paper_grid(R, 'mosae', 'MOSAE', 'fig_grid_mosae', conds=MAIN)
-    paper_metabolite_grid(R, 1, 'ccc', 'fig_metabolites_ccc_n1', conds=MAIN)
-    paper_bias(R, 1, 'fig_bias_n1')
-    paper_fits(R, 1, 'fig_fits_n1')
-    paper_distributions(R, 1, 'fig_distributions_n1')
-    paper_augmentations(R, 'fig_augmentations')
-    paper_invivo(R, 8, 'fig_invivo_fits')
-    R.args.out = os.path.join(out, 'appendix')
-    paper_families(R, 'mosae', 'MOSAE', 'fig_groups_mosae', groups=MAIN_GROUPS)
-    paper_distributions(R, 8, 'fig_distributions_n8')
-    paper_families(R, 'ccc_mean', "Lin's CCC, mean", 'fig_groups_ccc', groups=MAIN_GROUPS)
-    paper_screen(R, 'ccc_mean', "Lin's CCC (dot: mean over 1–8 subjects; bar: range)",
-                 'fig_screen_ccc', groups=MAIN_GROUPS)
-    paper_grid(R, 'ccc_mean', "Lin's CCC, mean over metabolites", 'fig_grid_ccc', conds=MAIN)
-    paper_families(R, 'mosae', 'MOSAE', 'fig_families_mosae')
-    paper_families(R, 'ccc_mean', "Lin's CCC, mean", 'fig_families_ccc')
-    paper_screen(R, 'mosae', 'MOSAE (dot: mean over 1–8 subjects; bar: range)',
-                 'fig_screen_all_mosae')
-    paper_screen(R, 'ccc_mean', "Lin's CCC (dot: mean over 1–8 subjects; bar: range)",
-                 'fig_screen_all_ccc')
-    paper_grid(R, 'mosae', 'MOSAE', 'fig_grid_all_mosae')
-    paper_grid(R, 'ccc_mean', "Lin's CCC, mean over metabolites", 'fig_grid_all_ccc')
-    paper_ladders(R, 'fig_ladders')
-    paper_selection_check(R, 'fig_selection_check')
-    paper_metabolite_grid(R, 1, 'mosae', 'fig_metabolites_mosae_n1', conds=MAIN)
-    for n in (1, 8):
-        for metric in ('ccc', 'mosae'):
-            paper_metabolite_grid(R, n, metric, f'fig_metabolites_all_{metric}_n{n}')
-    paper_metabolite_grid(R, 8, 'ccc', 'fig_metabolites_ccc_n8', conds=MAIN)
-    paper_bias(R, 8, 'fig_bias_n8')
-    paper_fits(R, 8, 'fig_fits_n8')
-    for n in (1, 8):
-        paper_convergence(R, n, f'fig_convergence_n{n}')
-    paper_binned(R, np.asarray(R.ts.snr, float), 'SNR (NAA)', 'fig_snr')
-    paper_binned(R, naa_linewidth(R.ts), 'NAA linewidth [Hz]', 'fig_linewidth')
-    R.args.out = out
 
 
 #**********#
@@ -1628,14 +1303,41 @@ def grid_table(R, name):
 
 
 def fig_grid(R):
-    """The cross-validated grid's figures and table (svs_ablation.py grid; --exp its folder)."""
+    """
+    The cross-validated grid's paper figures (svs_ablation.py grid; --exp its folder):
+    <out>/main and <out>/appendix, the single-spectrum figures from fold 0, and the table.
+    """
+    out = R.args.out
+    every = [c for _, m in grid_groups() for c, *_ in m]
+    names = {'none': SHORT['none']} | {c: f'{f}: {t}' for f, m in grid_groups() for c, t, *_ in m}
+    R.args.out = os.path.join(out, 'main')
     grid_accuracy(R, 'mosae', 'MOSAE', 'grid_accuracy_mosae')
     grid_accuracy(R, 'ccc_mean', "Lin's CCC, mean over metabolites", 'grid_accuracy_ccc')
     grid_gain(R, 'grid_gain')
+    paper_metabolite_grid(R, 1, 'ccc', 'fig_metabolites_ccc_n1', conds=MAIN, names=names)
+    paper_bias(R, 1, 'fig_bias_n1')
+    paper_fits(R, 1, 'fig_fits_n1')
+    paper_distributions(R, 1, 'fig_distributions_n1')
+    paper_augmentations(R, 'fig_augmentations')
+    paper_invivo(R, 8, 'fig_invivo_fits')
+    R.args.out = os.path.join(out, 'appendix')
     grid_families(R, 'mosae', 'MOSAE', 'grid_families_mosae')
     grid_families(R, 'ccc_mean', "Lin's CCC, mean", 'grid_families_ccc')
     for n in (1, 8):
         grid_convergence(R, n, f'grid_convergence_n{n}')
+        for metric in ('ccc', 'mosae'):
+            paper_metabolite_grid(R, n, metric, f'fig_metabolites_all_{metric}_n{n}', conds=every,
+                                  names=names)
+    paper_metabolite_grid(R, 1, 'mosae', 'fig_metabolites_mosae_n1', conds=MAIN, names=names)
+    paper_metabolite_grid(R, 8, 'ccc', 'fig_metabolites_ccc_n8', conds=MAIN, names=names)
+    paper_distributions(R, 8, 'fig_distributions_n8')
+    paper_bias(R, 8, 'fig_bias_n8')
+    paper_fits(R, 8, 'fig_fits_n8')
+    paper_ladders(R, 'fig_ladders')
+    paper_selection_check(R, 'fig_selection_check')
+    paper_binned(R, np.asarray(R.ts.snr, float), 'SNR (NAA)', 'fig_snr')
+    paper_binned(R, naa_linewidth(R.ts), 'NAA linewidth [Hz]', 'fig_linewidth')
+    R.args.out = out
     grid_table(R, 'grid_scores')
 
 
@@ -1795,8 +1497,7 @@ def fig_module_check(args):
 #**********#
 FIGURES = {'scaling': fig_scaling, 'samplers': fig_samplers, 'modules': fig_modules,
            'bias': fig_bias, 'metabolites': fig_metabolites, 'snr': fig_snr,
-           'linewidth': fig_linewidth, 'curves': fig_curves, 'paper': fig_paper,
-           'grid': fig_grid}
+           'linewidth': fig_linewidth, 'curves': fig_curves, 'grid': fig_grid}
 
 
 #: the convergence figures: (source, column, y label, note, file name, log y); source 'curve' is
