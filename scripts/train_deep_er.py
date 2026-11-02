@@ -93,14 +93,15 @@ TRAJECTORIES = {
     # (Klauser et al. 2024, the 64 x 64 x 31 protocol Deep-ER uses: circles of radius n / (8 FoV),
     # a quarter of kmax, 51 samples each, centres at uniform polar coordinates, under 5 % of them
     # through the centre, 4072 of them on the spherical stack; acceleration keeps those and a
-    # random share of the rest), gridded as Deep-ER's pipeline does (suppl.: a Hamming filter and
-    # Voronoi density compensation)
+    # random share of the rest), gridded with Deep-ER's Voronoi density compensation and without
+    # its Hamming filter: the challenge's data carry no window (dataset paper, section 2.10), and
+    # the filter took 80 % of the noise out of the input
     'eccentric-stack': dict(trajectory='stack_of_eccentric',
                             undersampling='center_crossing',
                             traj_params={'n_shots': 191, 'radius_frac': 0.25,
                                          'samples_per_shot': 51, 'center_frac': 0.04,
                                          'spherical': True},
-                            dcf='voronoi', hamming=True),
+                            dcf='voronoi', hamming=False),
     # true 3-D readouts, undersampled across all three axes
     'cones-3d':  dict(trajectory='cones_3d_rosette', undersampling='shell_based',
                       traj_params={'n_shots': 2048}, undersample_axes=(0, 1, 2)),
@@ -112,7 +113,7 @@ TRAJECTORIES = {
 
 #: The spectral arms the spatial ablation is layered on: none is Deep-ER's training without any
 #: augmentation, native its global phase, augmentrum ours, macromolecules included (the test
-#: truth, 'meta+mm', carries them).
+#: truth, 'meta+mm+baseline', carries them).
 ARMS = {
     'none':       [],
     'native':     [PhaseShift],
@@ -163,24 +164,30 @@ EVALUATION = dict(
     seed=0,
     val_acc=4.0, val_timepoints=8,
     test_acc=(2.0, 4.0, 6.0), test_timepoints=32,
-    val_mm_scale=0.15,              # the val subjects ship no MM: add the midpoint
     input_noise=1.0e-3,             # the challenge's own noise in every input (ACQUISITION_SIGMA)
 )
 #: The challenge's own noise per point and coil, real and imaginary each (TestSub1: all - meta -
 #: mm - baseline - nuisance): --target noisy puts it in the coil images.
 ACQUISITION_SIGMA = 1.0e-3
-#: k-space noise per image-component noise of the fully sampled reconstruction without the
-#: Hamming window, where the challenge's is defined: 4.92e-4 gives 1.0e-3; the window then leaves
-#: 2.0e-4 (results/deep_er/tests/voronoi_calibration.py).
+#: k-space noise per image-component noise of the fully sampled reconstruction, without a window
+#: as the challenge's: 4.92e-4 gives 1.0e-3 (results/deep_er/tests/voronoi_calibration.py).
 K_PER_IMAGE_SIGMA = 0.492
 #: Coil-image noise per image-component noise of the fully sampled reconstruction, alike.
 COIL_PER_IMAGE_SIGMA = 1.107
 
 
+#: ChallengeBaseline's peak per voxel over the voxel's spectral peak: the release's test baselines
+#: span 0.052-0.173 of their metabolites + MM (5th-95th percentile, TestSub10).
+BASELINE_FRAC = (0.045, 0.18)
+
 #: Undersampling patterns per trajectory and acceleration, as Deep-ER trains on its 3T data
 #: (dataloaderBatchNonCart.py: "acc_ind = random.randint(0,4)"); each pattern's Voronoi weights are
 #: built once.
 PATTERNS = 5
+
+#: The challenge's macromolecules of every contest subject, which the release ships only inside xtAll
+#: (--challenge-mm builds them): the two spectral shapes and per subject their coefficient maps.
+MM_DIR = 'data/mrsi_challenge_mm'
 
 #: One subject's metabolite signal as complex64: 64 x 64 x 32 x 384 x 8 bytes.
 POOL_GB_PER_SUBJECT = 0.403
@@ -204,14 +211,20 @@ def build_pipeline(args, device, keep_all: bool = False) -> AugmentationPipeline
     kinds = SPATIAL_KINDS if args.spatial == 'all' else \
         (() if args.spatial == 'none' else (args.spatial,))
     field = FieldMap(args.data_dir, subjects(args)['train'], 'clean')
-    spatial = [SpatialTransforms(kinds, field=field, **SPATIAL)] if kinds else []
+    augmentrum = dict(kinds=kinds, **SPATIAL) if kinds else None
+    paul = PAUL if args.paul else None
+    # --swap: Deep-ER's transforms before the coils, Augmentrum's after the reconstruction
+    before, after = (paul, augmentrum) if args.swap else (augmentrum, paul)
+    spatial = [SpatialTransforms(field=field, **before)] if before else []
     coils = CoilSampler(mode='synthesize', n_coils=args.n_coils, source=CachedBirdcage(),
                         seed=args.seed)
     acquisition = acquisition_step(args, (args.acc_low, args.acc_high))
 
     steps = [
         field,                                                    # its B0 map (make_batch)
-        ToDevice(device),                                         # 0. one volume to the GPU
+        ToDevice(device),                                         # 0. one volume to the GPU,
+        ChallengeMM(field),                                       #    the challenge's MM added
+        ChallengeBaseline(),                                      #    and its baseline
         *spectral_steps(args.arm),                                # 1. augment the spectra
         TimepointSampler(None if keep_all else args.n_timepoints),# 2. keep what is trained on
         *spatial,                                                 # 3. augment the object
@@ -220,7 +233,7 @@ def build_pipeline(args, device, keep_all: bool = False) -> AugmentationPipeline
         acquisition,                                              # 6. TARGET (--target),
                                                                   #    INPUT undersampled
         *([ImageSpaceTransforms(acquisition, coils, field=field,  # 7. --paul: both, as
-                                **PAUL)] if args.paul else []),   #    reconstructed
+                                **after)] if after else []),      #    reconstructed
     ]
     if args.crop_t:                                               # debug: shorter FID
         steps.insert(1, ZeroFill(target_pts=args.crop_t))
@@ -228,14 +241,15 @@ def build_pipeline(args, device, keep_all: bool = False) -> AugmentationPipeline
     return AugmentationPipeline(steps, user_kwargs=dict(RANGES))
 
 
-def acquisition_noise(args):
+def acquisition_noise(args, seed=None):
     """
     --target noisy: the acquisition's own noise in the coil images, so in
     the target and in the input alike, as in Deep-ER, whose target is the
     fully sampled reconstruction of the data the input is undersampled
-    from. --target clean puts it into the input's samples only.
+    from. --target clean puts it into the input's samples only. *seed* pins
+    the noise.
     """
-    return [Noise(sigma=ACQUISITION_SIGMA)] if args.target == 'noisy' else []
+    return [Noise(sigma=ACQUISITION_SIGMA, seed=seed)] if args.target == 'noisy' else []
 
 
 def eval_pipeline(args, device, field: 'FieldMap', n_timepoints: int, acc: float,
@@ -243,27 +257,35 @@ def eval_pipeline(args, device, field: 'FieldMap', n_timepoints: int, acc: float
     """
     The fixed chain for validation and test: no augmentation, one acceleration,
     the challenge's own noise in the input whatever the run trained with.
+
+    A FID built in pulls of timepoints keeps one acquisition (trajectory,
+    mask, coils) but gets new noise in every pull, seeded by its first
+    timepoint: with the root seed alone every pull drew the same noise,
+    which repeats along the FID and puts spurious lines into the spectra.
     """
+    noise_seed = None if np.isscalar(n_timepoints) else \
+        EVALUATION['seed'] + 1 + int(np.asarray(n_timepoints)[0])
     steps = [
         field,
         ToDevice(device),
-        *([Macromolecules(mm_scale=EVALUATION['val_mm_scale'])] if add_mm else []),
+        *([ChallengeMM(field), ChallengeBaseline(seed=EVALUATION['seed'])] if add_mm else []),
         TimepointSampler(n_timepoints, evenly=True),
         CoilSampler(mode='synthesize', n_coils=args.n_coils, source=CachedBirdcage()),
         Tap(name='truth'),                    # the noise-free signal, for the figures
-        *acquisition_noise(args),
+        *acquisition_noise(args, seed=noise_seed),
         acquisition_step(args, acc, traj_seed=EVALUATION['seed'],
-                         sigma_k=EVALUATION['input_noise'] * K_PER_IMAGE_SIGMA),
+                         sigma_k=EVALUATION['input_noise'] * K_PER_IMAGE_SIGMA, seed=noise_seed),
     ]
     return AugmentationPipeline(steps)
 
 
-def acquisition_step(args, accelerations, traj_seed=None, sigma_k=None) -> 'Acquisition':
+def acquisition_step(args, accelerations, traj_seed=None, sigma_k=None,
+                     seed=None) -> 'Acquisition':
     """
-    The acquisition. Its trajectory is placed anew on every call unless it
-    gets a seed of its own: training leaves it free, the fixed sets pin it.
+    The acquisition. Its trajectory and mask are placed anew on every call unless it
+    gets a seed of its own: training leaves them free, the fixed sets pin them.
     *sigma_k* replaces the run's noise, --noise's included, with k-space noise on the input's
-    samples.
+    samples; *seed* pins that noise.
     """
     trajectory = dict(TRAJECTORIES[args.trajectory])
     if traj_seed is not None and 'traj_params' in trajectory:
@@ -279,6 +301,7 @@ def acquisition_step(args, accelerations, traj_seed=None, sigma_k=None) -> 'Acqu
         noise_sigma_k=0.0 if args.target == 'noisy' else
         args.noise_sigma_k if sigma_k is None else sigma_k,
         pixdim=MRSIChallengeDataModule.VOXEL_MM,
+        us_seed=traj_seed, seed=seed,
         **trajectory,
     )
 
@@ -308,11 +331,12 @@ class Acquisition(KspaceUndersampling):
     drawn anew every call with 0. Noise of the module's own (--noise-sigma-k) goes into
     the input's samples only; *shared_sigma* draws --noise's level per call
     for the coil images, a realisation in the target and the input alike.
-    The target is kept in "last_target_".
+    The target is kept in "last_target_". A *seed* pins the module's own draws
+    (its noise), which a pipeline seed then leaves alone.
     """
 
     def __init__(self, accelerations, shared_sigma=(0.0, 0.0), trajectories: int = 0,
-                 patterns: int = 0, band_target: bool = False, **kwargs):
+                 patterns: int = 0, band_target: bool = False, seed=None, **kwargs):
         super().__init__(acceleration_factor=1.0, **kwargs)
         self.accelerations = accelerations
         self.shared_sigma = shared_sigma
@@ -397,14 +421,15 @@ class FieldMap(BaseModule):
     def __init__(self, data_dir, names, signal: str):
         super().__init__()
         aux = [MRSIChallengeDataModule(data_dir).read_aux(name, signal) for name in names]
+        self.names = tuple(names)
         self.maps = torch.as_tensor(np.stack([a['B0map'] for a in aux]), dtype=torch.float32)
         self.t = torch.as_tensor(aux[0]['t'], dtype=torch.float64)
-        self.last_ = None
+        self.last_, self.index_ = None, None
 
     def process_tensor(self, data_array, water_array=None, backend=None, pool_origin=None,
                        **kwargs):
-        index = torch.as_tensor(pool_origin.indices).cpu()
-        self.last_ = self.maps[index].to(data_array.device)            # (B, X, Y, Z)
+        self.index_ = torch.as_tensor(pool_origin.indices).cpu()
+        self.last_ = self.maps[self.index_].to(data_array.device)      # (B, X, Y, Z)
         return data_array, water_array
 
     def phasor(self, timepoints, device):
@@ -412,6 +437,96 @@ class FieldMap(BaseModule):
         t = self.t[torch.as_tensor(np.asarray(timepoints))].to(self.last_.device)
         angle = -2.0 * np.pi * t.view(-1, 1, 1, 1) * self.last_[0].double()
         return torch.polar(torch.ones_like(angle), angle).to(device, torch.cfloat)
+
+
+#**************************************************************************************************#
+#                                       Class ChallengeMM                                          #
+#**************************************************************************************************#
+#                                                                                                  #
+# Adds the challenge's own macromolecules of the subject a pull comes from.                        #
+#                                                                                                  #
+#**************************************************************************************************#
+class ChallengeMM(BaseModule):
+    """
+    Adds the challenge's own macromolecules of the subject a pull comes from.
+
+    The release ships them only inside xtAll; MM_DIR holds their two spectral
+    shapes and each subject's coefficient maps (challenge_mm), with B0 undone,
+    so they get the subject's B0 back here, as its metabolites carry it. The
+    pull's subject is the one *field* (FieldMap, before the volume moves to
+    the GPU) recorded. A shorter FID (--crop-t) keeps their first points.
+    """
+
+    SUPPORTED_BACKENDS = (Backend.PYTORCH,)
+    DOMAIN = Domain(spectral='time')
+    MASKS = 'pass'
+
+    def __init__(self, field: FieldMap):
+        super().__init__()
+        self.field = field
+        self.shapes = torch.as_tensor(np.load(Path(MM_DIR) / 'shapes.npy')).to(torch.cfloat)  # (2, T)
+        self.coefs = torch.as_tensor(np.stack([np.load(Path(MM_DIR) / f'{name}.npy')
+                                               for name in field.names]))           # (S, 2, X, Y, Z)
+
+    def process_tensor(self, data_array, water_array=None, backend=None, **kwargs):
+        dev, n = data_array.device, data_array.shape[-1]
+        coefs = self.coefs[self.field.index_].to(dev)                   # the pull's subjects
+        mm = torch.einsum('bkxyz,kt->bxyzt', coefs, self.shapes[:, :n].to(dev))
+        angle = 2.0 * np.pi * self.field.last_.to(dev).double()[..., None] * self.field.t[:n].to(dev)
+        return data_array + (mm * torch.polar(torch.ones_like(angle), angle)).to(data_array.dtype), \
+            water_array
+
+
+#**************************************************************************************************#
+#                                    Class ChallengeBaseline                                       #
+#**************************************************************************************************#
+#                                                                                                  #
+# Adds the challenge's spectral baseline, drawn anew in every voxel of the head.                   #
+#                                                                                                  #
+#**************************************************************************************************#
+class ChallengeBaseline(BaseModule):
+    """
+    Adds the challenge's spectral baseline, drawn anew in every voxel of the head.
+
+    The release ships it only with the test truth (xtBaseline); the dataset
+    paper (section 2.9) gives its generator: a random walk over 1-6 ppm, pinned
+    to zero at both ends, Gaussian steps of SD 0.05 at 50 points per ppm,
+    confined to [-1, 1] and smoothed over 0.35-0.40 of its length. Its real
+    spectrum is completed by its Hilbert transform into a causal FID, as the
+    release's (all its energy in the first 20 points), without B0. Its peak
+    over the voxel's spectral peak is drawn from BASELINE_FRAC.
+    """
+
+    SUPPORTED_BACKENDS = (Backend.PYTORCH,)
+    DOMAIN = Domain(spectral='time')
+    MASKS = 'pass'
+
+    def __init__(self, seed=None):
+        super().__init__()
+
+    def process_tensor(self, data_array, water_array=None, backend=None, **kwargs):
+        n, dev = data_array.shape[-1], data_array.device
+        ppm = torch.fft.fftshift(torch.fft.fftfreq(n, 1.0 / kwargs['sw_hz'], device=dev)) \
+            / kwargs['sf_mhz'] + 4.7
+        band = torch.nonzero((ppm >= 1.0) & (ppm <= 6.0)).flatten()
+        peak = torch.fft.fft(data_array, dim=-1).abs().amax(dim=-1)              # (B, X, Y, Z)
+        head = peak > 0
+        v, m = int(head.sum()), len(band)
+        sd = 0.05 * (50.0 / (m / 5.0)) ** 0.5            # a ppm of walk spreads as at 50 points
+        walk = torch.cumsum(self.rng.normal((v, m), like=peak) * sd, dim=-1)
+        walk = (walk - walk[:, -1:] * torch.arange(1, m + 1, device=dev) / m).clamp(-1.0, 1.0)
+        width = int(round(float(self.rng.uniform((), low=0.35, high=0.40)) * m)) | 1
+        walk = nn.functional.avg_pool1d(walk[:, None], width, stride=1, padding=width // 2)[:, 0]
+        walk = walk / walk.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
+        frac = self.rng.uniform((v, 1), like=peak, low=BASELINE_FRAC[0], high=BASELINE_FRAC[1])
+        spectrum = torch.zeros(v, n, device=dev)
+        spectrum[:, band] = walk * frac * peak[head][:, None]
+        fid = torch.fft.ifft(torch.fft.ifftshift(spectrum, dim=-1), dim=-1)
+        fid[:, n // 2 + 1:] = 0                            # causal: the analytic signal of the
+        fid[:, 1:n // 2] *= 2                              # real spectrum
+        out = data_array.clone()
+        out[head] = out[head] + fid.to(data_array.dtype)
+        return out, water_array
 
 
 #**************************************************************************************************#
@@ -1054,7 +1169,14 @@ def pool_on_gpu(args, device) -> bool:
 
 
 def subjects(args):
-    return MRSIChallengeDataModule.resolve({'train': args.train, 'val': args.val})
+    """
+    *args.train* contest subjects drawn by *args.seed* for training and the last *args.val* for
+    validation, whatever the training size: Sub1-19 and Sub20-24 at the defaults.
+    """
+    contest = MRSIChallengeDataModule.TRAIN_SUBJECTS
+    pool, val = contest[:-args.val], contest[-args.val:]
+    train = np.random.default_rng(args.seed).choice(len(pool), args.train, replace=False)
+    return MRSIChallengeDataModule.resolve({'train': [pool[i] for i in sorted(train)], 'val': val})
 
 
 def fixed_set(args, device, split: str, names, acc: float, n_timepoints: int):
@@ -1063,11 +1185,12 @@ def fixed_set(args, device, split: str, names, acc: float, n_timepoints: int):
 
     Built from EVALUATION's root seed, so every run — whatever its own seed
     or condition — sees the same coils, masks, noise and timepoints. The
-    validation subjects ship only the metabolites, so they get the midpoint
-    macromolecule level; the test truth ('meta+mm') has its own.
+    validation subjects ship only the metabolites, so they get the challenge's
+    macromolecules and baseline (ChallengeMM, ChallengeBaseline); the test truth
+    ('meta+mm+baseline') has its own.
     """
     is_test = split.startswith('test')
-    signal = 'meta+mm' if is_test else 'clean'
+    signal = 'meta+mm+baseline' if is_test else 'clean'
     field = FieldMap(args.data_dir, names, signal)
     aug = MRSIChallengeData(
         args.data_dir, signal={split: signal},
@@ -1308,7 +1431,7 @@ def preview(args):
 #   training   #
 #**************#
 def run_name(args) -> str:
-    return (f"{args.arm}_{args.spatial}{'_paul' if args.paul else ''}"
+    return (f"{args.arm}_{args.spatial}{'_paul' if args.paul else ''}{'_swap' if args.swap else ''}"
             f"{'_noise' if args.noise else ''}"
             f"_{args.trajectory}_n{args.train}_s{args.seed}")
 
@@ -1706,6 +1829,36 @@ def fetch_all(args):
     names = list(M.TRAIN_SUBJECTS) + list(M.TRACK1_SUBJECTS) + list(M.TRACK2_SUBJECTS)
     M.fetch(names, root=args.data_dir)
     print(f"all {len(names)} subjects in {args.data_dir}")
+
+
+def challenge_mm(args):
+    """
+    The challenge's macromolecules of every contest subject into MM_DIR, once: the two strongest
+    spectral shapes of the training subjects' xtAll - xtMeta - xtNuisance with B0 undone (the
+    MM, which the challenge scales by ratios to tCr that differ a little between grey and white
+    matter, and noise), and each subject's coefficient maps on them, in its brain.
+    """
+    M, out = MRSIChallengeDataModule(args.data_dir), Path(MM_DIR)
+    out.mkdir(parents=True, exist_ok=True)
+
+    def residual(name):
+        aux = M.read_aux(name, 'meta')
+        ph = np.exp(-2j * np.pi * aux['B0map'][..., None] * aux['t'])
+        r = (M.read_component(name, 'all') - M.read_component(name, 'meta')
+             - M.read_component(name, 'nuisance')) * ph
+        return r.astype(np.complex128), aux['brainMask'] > 0
+
+    gram = 0
+    for name in MRSIChallengeDataModule.TRAIN_SUBJECTS[:-args.val]:     # never the validation's
+        r, brain = residual(name)
+        gram = gram + r[brain].conj().T @ r[brain]
+    u = np.linalg.eigh(gram)[1][:, ::-1][:, :2]          # coefficients x @ u, signals u^H
+    np.save(out / 'shapes.npy', u.conj().T)
+    for name in MRSIChallengeDataModule.TRAIN_SUBJECTS:
+        r, brain = residual(name)
+        np.save(out / f'{name}.npy', np.moveaxis(np.where(brain[..., None], r @ u, 0), -1, 0)
+                .astype(np.complex64))
+    print(f"the challenge's MM of {len(MRSIChallengeDataModule.TRAIN_SUBJECTS)} subjects in {out}")
 
 
 #: Speed options --tune compares on the heaviest condition.
@@ -2446,6 +2599,9 @@ def main():
                                            "none).")
     parser.add_argument('--paul', action='store_true',
                         help="Deep-ER's own spatial augmentation (PAUL), in image space.")
+    parser.add_argument('--swap', action='store_true',
+                        help="Each spatial augmentation in the other's place: --paul before the "
+                             "coils, --spatial after the reconstruction.")
     parser.add_argument('--noise', action='store_true',
                         help="Extra noise, level drawn per pull (INPUT_NOISE), in the input and "
                              "the target alike: in the coil images, before the acquisition.")
@@ -2524,6 +2680,9 @@ def main():
                              "(<out-dir>/figures), then exit.")
     parser.add_argument('--fetch', action='store_true',
                         help="Download every subject of the ablation once, then exit.")
+    parser.add_argument('--challenge-mm', action='store_true',
+                        help="Build the challenge's macromolecules of every contest subject "
+                             "(MM_DIR) once, then exit.")
     parser.add_argument('--tune', action='store_true',
                         help="Time the speed options on this GPU and print the fastest flags.")
     parser.add_argument('--gpus', type=int, nargs='+', default=None,
@@ -2539,6 +2698,8 @@ def main():
         figures(args)
     elif args.fetch:
         fetch_all(args)
+    elif args.challenge_mm:
+        challenge_mm(args)
     elif args.tune:
         tune(parser, args)
     elif not one_run:

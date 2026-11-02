@@ -44,13 +44,14 @@ import train_deep_er as deep_er
 #: 2018). In the grid's order, the slowest first.
 MODELS = {'deep-er': 1e-5, 'varnet': 1e-3, 'diffusion': 1e-4, 'unet': 1e-3}
 #: The spatial conditions: none, each of Augmentrum's transforms alone (sizes in the Deep-ER
-#: script's SPATIAL), all of them, and Deep-ER's own augmentation in image space (its PAUL).
-SPATIAL = ('none',) + deep_er.SPATIAL_KINDS + ('all', 'paul')
+#: script's SPATIAL), all of them, and Deep-ER's own augmentation in image space (its PAUL);
+#: all-image and paul-object put Augmentrum's in Deep-ER's place and Deep-ER's in Augmentrum's.
+SPATIAL = ('none',) + deep_er.SPATIAL_KINDS + ('all', 'paul', 'all-image', 'paul-object')
 #: What this study fixes of the Deep-ER script's acquisition: no spectral augmentation, and the
 #: target is the input's own scan fully sampled, the challenge's noise in its coil images, so in
 #: the input and the target alike.
 DEEP_ER_SETTINGS = dict(arm='none', target='noisy', noise=False, noise_sigma_k=0.0,
-                        ksp_mode='nufft', crop_t=None, pool_on_gpu=None)
+                        ksp_mode='nufft', crop_t=None)
 #: U-Net channels at the first level, doubled at each of its poolings (fastMRI's 32; three
 #: poolings take the 64 x 64 x 32 grid to 8 x 8 x 4).
 WIDTH, DEPTH = 32, 3
@@ -275,12 +276,22 @@ def build_model(args) -> nn.Module:
         memory_format=torch.channels_last_3d)
 
 
-def train_loss(model, loss_func, batch, amp: bool):
-    """The diffusion model's loss on its noise; the others' Deep-ER image loss on their output."""
+def train_loss(model, loss_func, batch, amp: bool, spectral: bool = False):
+    """
+    The diffusion model's loss on its noise; the others' Deep-ER image loss on their output, or
+    with *spectral* the MSE in the signal's own units: each timepoint's, on its input scale, times
+    that scale squared (over the acquisition's noise level, to keep it near one). By Parseval that
+    is the MSE of the spectra, so the noise-only tail of the FID counts what it adds to them.
+    """
     if isinstance(model, Diffusion):
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=amp):
             return model.loss(batch['img_gt'], batch['inputs_img'])
-    return deep_er.run_batch(model, loss_func, batch, amp)[0]
+    if not spectral:
+        return deep_er.run_batch(model, loss_func, batch, amp)[0]
+    with torch.autocast('cuda', dtype=torch.bfloat16, enabled=amp):
+        reco, _ = model(batch['inputs_img'], batch['inputs_kspace'], batch['sense'], batch)
+    err = ((reco.float() - batch['img_gt']) * batch['mask'][:, None]).pow(2).flatten(1).mean(1)
+    return (err * (batch['scale'].flatten() / deep_er.ACQUISITION_SIGMA) ** 2).mean()
 
 
 #**************#
@@ -288,12 +299,13 @@ def train_loss(model, loss_func, batch, amp: bool):
 #**************#
 def deep_er_args(args) -> argparse.Namespace:
     """*args* as the Deep-ER script's pipeline and evaluation read them."""
-    paul = args.spatial == 'paul'
+    paul = args.spatial in ('paul', 'paul-object')
     return argparse.Namespace(**{**vars(args), **DEEP_ER_SETTINGS, 'crop_t': args.crop_t,
                                  'target': args.target,
                                  # the noise-free target gets the noise in the input (INPUT_NOISE)
                                  'noise': args.target == 'truth',
-                                 'spatial': 'none' if paul else args.spatial, 'paul': paul})
+                                 'spatial': 'none' if paul else args.spatial.removesuffix('-image'),
+                                 'paul': paul, 'swap': args.spatial in ('all-image', 'paul-object')})
 
 
 def run_name(args) -> str:
@@ -301,8 +313,9 @@ def run_name(args) -> str:
     target = '' if args.target == 'noisy' else f"_{args.target}"
     scale = '' if args.scale == 'timepoint' else f"_{args.scale}scale"
     loss = '' if args.loss == 'mse+ssim' else f"_{args.loss}"
+    acc = '' if (args.acc_low, args.acc_high) == (4, 4) else f"_acc{args.acc_low}-{args.acc_high}"
     return (f"{args.model}_{args.spatial}_{args.trajectory}_n{args.train}_s{args.seed}"
-            f"{crop}{target}{scale}{loss}")
+            f"{crop}{target}{scale}{loss}{acc}")
 
 
 def train(args):
@@ -316,6 +329,8 @@ def train(args):
 
     settings = deep_er_args(args)
     deep_er.SCALE = args.scale
+    if args.acc_low == args.acc_high:     # validate at the one acceleration trained on
+        deep_er.EVALUATION['val_acc'] = float(args.acc_low)
     aug = deep_er.build_train_data(settings, device)
     model = build_model(args).to(device)
     loss_func = deep_er.make_loss(use_ssim=args.loss == 'mse+ssim')
@@ -329,7 +344,7 @@ def train(args):
         batch, _ = next(deep_er.pulls(aug, 'train', device))
         for key, value in batch.items():
             print(f"  {key:14s} {tuple(value.shape)!s:24s} {value.dtype}")
-        loss = train_loss(model, loss_func, batch, amp)
+        loss = train_loss(model, loss_func, batch, amp, spectral=args.loss == 'spectral')
         loss.backward()
         grads = sum(p.grad.abs().sum().item() for p in model.parameters() if p.grad is not None)
         val, _ = deep_er.evaluate(model, loss_func, [batch], amp)
@@ -389,7 +404,7 @@ def train(args):
     while step < args.steps:
         batch, _ = next(batches)
         optimizer.zero_grad(set_to_none=True)
-        loss = train_loss(model, loss_func, batch, amp)
+        loss = train_loss(model, loss_func, batch, amp, spectral=args.loss == 'spectral')
         loss.backward()
         optimizer.step()
         running.append(loss.detach())
@@ -503,7 +518,8 @@ def main():
                              "every network x spatial condition.")
     parser.add_argument('--spatial', choices=SPATIAL, default='none',
                         help="One of Augmentrum's spatial transforms, all of them, or paul: "
-                             "Deep-ER's own augmentation, in image space.")
+                             "Deep-ER's own augmentation, in image space; all-image and "
+                             "paul-object swap the two places.")
     parser.add_argument('--trajectory', choices=sorted(deep_er.TRAJECTORIES),
                         default='eccentric-stack')
     parser.add_argument('--trajectories', type=int, default=19,
@@ -525,9 +541,10 @@ def main():
                         help="noisy: the input's own scan fully sampled, the challenge's noise "
                              "in both; truth: the noise-free truth band-limited to the "
                              "trajectory's k-space, the noise in the input alone.")
-    parser.add_argument('--loss', choices=['mse+ssim', 'mse'], default='mse+ssim',
-                        help="Deep-ER's image loss, MSE + (1 - SSIM), or the MSE alone (SSIM is "
-                             "blind to a gain).")
+    parser.add_argument('--loss', choices=['mse+ssim', 'mse', 'spectral'], default='mse+ssim',
+                        help="Deep-ER's image loss, MSE + (1 - SSIM), the MSE alone (SSIM is "
+                             "blind to a gain), or the MSE in the signal's units, the spectra's "
+                             "(the whole FID, its noise-only tail weighted as it adds to them).")
     parser.add_argument('--scale', choices=['timepoint', 'pull'], default='timepoint',
                         help="What the volumes are scaled by: each timepoint's input maximum "
                              "(Deep-ER) or the pull's, so the noise-only tail of the FID stays "
@@ -541,6 +558,9 @@ def main():
     parser.add_argument('--eval-every', type=int, default=1000)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--device', default=None)
+    parser.add_argument('--pool-on-gpu', action=argparse.BooleanOptionalAction, default=None,
+                        help="Keep the training subjects on the GPU (0.4 GB each). "
+                             "Default: when it has room for them and 16 GB more.")
     parser.add_argument('--amp', action=argparse.BooleanOptionalAction, default=True,
                         help="bfloat16 convolutions; FFTs and the loss stay float32.")
     parser.add_argument('--compile', action=argparse.BooleanOptionalAction, default=True)
