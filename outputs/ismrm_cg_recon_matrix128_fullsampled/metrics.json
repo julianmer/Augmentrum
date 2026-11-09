@@ -1,0 +1,13 @@
+[
+  {
+    "reconstruction": "R5_full",
+    "nrmse": 0.35600411891937256,
+    "true_model_residual": 0.2512574791908264,
+    "iterations": 17,
+    "converged": true,
+    "runtime_s": 261.50531363487244,
+    "n_shots": 402,
+    "lam": 0.1,
+    "n_segments": 32
+  }
+]

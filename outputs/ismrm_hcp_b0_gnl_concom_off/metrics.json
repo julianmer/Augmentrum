@@ -1,0 +1,16 @@
+{
+  "raw_b0": {
+    "iterations": 17,
+    "converged": true,
+    "runtime_s": 149.3988118171692,
+    "nrmse": 0.4266592539308711,
+    "nce": 27.903397735440297
+  },
+  "smoothed_b0": {
+    "iterations": 13,
+    "converged": true,
+    "runtime_s": 124.41417622566223,
+    "nrmse": 0.4136643441046287,
+    "nce": 26.1916736263448
+  }
+}

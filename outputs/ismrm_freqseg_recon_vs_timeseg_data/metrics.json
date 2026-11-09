@@ -1,0 +1,9 @@
+{
+  "nrmse": 0.4232322479965177,
+  "true_model_residual": 0.27731747379558724,
+  "iterations": 17,
+  "converged": true,
+  "runtime_s": 150.16735434532166,
+  "L_per_shot": 32,
+  "cg_lambda": 0.1
+}

@@ -1,0 +1,90 @@
+[
+  {
+    "reconstruction": "R0_nominal",
+    "nrmse": 0.5983664989471436,
+    "true_model_residual": 0.3335617482662201,
+    "iterations": 9,
+    "converged": true,
+    "runtime_s": 2.4967641830444336
+  },
+  {
+    "reconstruction": "R1_b0",
+    "nrmse": 0.3989245295524597,
+    "true_model_residual": 0.27695050835609436,
+    "iterations": 16,
+    "converged": true,
+    "runtime_s": 127.42704105377197
+  },
+  {
+    "reconstruction": "R2_b0_b1",
+    "nrmse": 0.392494261264801,
+    "true_model_residual": 0.2756369411945343,
+    "iterations": 17,
+    "converged": true,
+    "runtime_s": 135.8512887954712
+  },
+  {
+    "reconstruction": "R3_b0_b1_girf",
+    "nrmse": 0.4035798907279968,
+    "true_model_residual": 0.2896643877029419,
+    "iterations": 17,
+    "converged": true,
+    "runtime_s": 135.28208231925964
+  },
+  {
+    "reconstruction": "R4_plus_concomitant",
+    "nrmse": 0.4035809636116028,
+    "true_model_residual": 0.2896651029586792,
+    "iterations": 17,
+    "converged": true,
+    "runtime_s": 135.09897255897522
+  },
+  {
+    "reconstruction": "R5_full",
+    "nrmse": 0.3613670766353607,
+    "true_model_residual": 0.24657565355300903,
+    "iterations": 17,
+    "converged": true,
+    "runtime_s": 134.78510761260986
+  },
+  {
+    "reconstruction": "leaveout_b0",
+    "nrmse": 0.604303777217865,
+    "true_model_residual": 0.3376008868217468,
+    "iterations": 12,
+    "converged": true,
+    "runtime_s": 102.95151734352112
+  },
+  {
+    "reconstruction": "leaveout_b1",
+    "nrmse": 0.36974629759788513,
+    "true_model_residual": 0.24888822436332703,
+    "iterations": 16,
+    "converged": true,
+    "runtime_s": 129.30856943130493
+  },
+  {
+    "reconstruction": "leaveout_girf",
+    "nrmse": 0.397560179233551,
+    "true_model_residual": 0.27746519446372986,
+    "iterations": 17,
+    "converged": true,
+    "runtime_s": 134.16697645187378
+  },
+  {
+    "reconstruction": "leaveout_concomitant",
+    "nrmse": 0.3613678514957428,
+    "true_model_residual": 0.24657577276229858,
+    "iterations": 17,
+    "converged": true,
+    "runtime_s": 135.45523977279663
+  },
+  {
+    "reconstruction": "leaveout_gnl",
+    "nrmse": 0.4035809636116028,
+    "true_model_residual": 0.2896651029586792,
+    "iterations": 17,
+    "converged": true,
+    "runtime_s": 134.56496286392212
+  }
+]

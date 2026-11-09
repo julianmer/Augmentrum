@@ -61,9 +61,9 @@ def _prepare_context(adapter: "spa.RepoAdapter", inputs: "spa.FigureInputs", n_c
                                             z=adapter._slice_offset_m)
     positions = positions_cpu.to(device)
 
-    x_true = torch.from_numpy(adapter._flatten(inputs.anatomy).astype(np.complex64)).to(device)
-    b1plus_map = torch.from_numpy(adapter._flatten(inputs.b1_rel).astype(np.complex64)).to(device)
-    b0_hz_flat = adapter._flatten(inputs.b0_hz).astype(np.float32)
+    x_true = torch.from_numpy(adapter._flatten(inputs.anatomy).astype(np.complex128)).to(device)
+    b1plus_map = torch.from_numpy(adapter._flatten(inputs.b1_rel).astype(np.complex128)).to(device)
+    b0_hz_flat = adapter._flatten(inputs.b0_hz).astype(np.float64)
 
     # Synthetic multi-coil receive array (augmentrum.sampling.coil_sampling.Birdcage - built from
     # pure grid geometry, no data/download needed; RSS-normalized to 1). Testing whether real
@@ -76,7 +76,7 @@ def _prepare_context(adapter: "spa.RepoAdapter", inputs: "spa.FigureInputs", n_c
         (nx, ny, 1), rng=np.random.default_rng(0))[:, :, 0, :]   # (nx, ny, n_coils)
     coil_map = torch.from_numpy(np.stack(
         [adapter._flatten(coil_grid[:, :, c]) for c in range(n_coils)], axis=0
-    ).astype(np.complex64)).to(device)   # (n_coils, N)
+    ).astype(np.complex128)).to(device)   # (n_coils, N)
 
     # Plain numpy, NOT a device tensor: GriddingNUFFT.forward/adjoint call np.asarray(coords)
     # internally (augmentrum/sampling/kspace_reconstructor.py's _for_interpolator), which fails
@@ -85,7 +85,7 @@ def _prepare_context(adapter: "spa.RepoAdapter", inputs: "spa.FigureInputs", n_c
     kmax_xy = nx / (2.0 * inputs.fov_m)
     coords_nominal = (k_nominal.T[:, :2] / (2.0 * kmax_xy)).astype(np.float32)
     coords_actual = (k_actual.T[:, :2] / (2.0 * kmax_xy)).astype(np.float32)
-    t_axis = (torch.arange(T, dtype=torch.float32) * dt_s).to(device)
+    t_axis = (torch.arange(T, dtype=torch.float64) * dt_s).to(device)
 
     b0_term = spa._MultiShotStaticOffResonancePhase(
         torch.from_numpy(b0_hz_flat).to(device), n_shots, samples_per_shot, dt_s)
@@ -105,7 +105,7 @@ def _prepare_context(adapter: "spa.RepoAdapter", inputs: "spa.FigureInputs", n_c
     # docstrings for the exact algebraic identity this relies on. dk_error is in the SAME
     # cycles/m units as k_nominal/k_actual; positions are in meters, so phi = -2*pi*dk.r is in
     # radians, matching every other phase term here.
-    girf_term = _GIRFTrajectoryErrorPhase(torch.from_numpy(dk_error).float().to(device))
+    girf_term = _GIRFTrajectoryErrorPhase(torch.from_numpy(dk_error).double().to(device))
 
     nufft = adapter._GriddingNUFFT((nx, ny), osf=2.0)
 
@@ -115,6 +115,9 @@ def _prepare_context(adapter: "spa.RepoAdapter", inputs: "spa.FigureInputs", n_c
         coords_nominal=coords_nominal, coords_actual=coords_actual, nufft=nufft,
         b0_term=b0_term, concomitant_term=concomitant_term, girf_term=girf_term,
         gnl_term_nominal=gnl_term_nominal, gnl_term_actual=gnl_term_actual, coil_map=coil_map,
+        k_nominal_raw=k_nominal,   # (ndim, T) numpy, cycles/m - only _generate_reference_exact
+                                   # needs this (spa.gmx.ForwardOperator's own "k_nominal" arg);
+                                   # everything else uses the normalized coords_nominal/coords_actual
     )
 
 
@@ -131,6 +134,144 @@ def _operator_from_context(ctx: Dict, config: PhysicsConfig) -> LinearMRIOperato
         config=config,
     )
     return op.prepare()
+
+
+def _generate_reference_exact(adapter: "spa.RepoAdapter", ctx: Dict, config: PhysicsConfig,
+                              n_coils: int = 8) -> torch.Tensor:
+    """
+    Generates y_ref via brute-force per-sample NUDFT (spa.gmx.ForwardOperator, GPU-patched by
+    _patch_girf_sim_for_device - the SAME exact encode already used/validated all session by
+    spatial_physics_ablation.py's own simulate_all) instead of LinearMRIOperator's segmented
+    piecewise-constant-in-r phase approximation.
+
+    Why this exists (the user's own question, not a hypothetical): using the SAME segmented
+    approximation on BOTH sides - to synthesize y_ref AND to reconstruct from it - is an inverse
+    crime (a named methodological flaw in the inverse-problems literature): the reconstruction is
+    then scored against physics it was already built to match exactly, rather than against the
+    genuinely-unmodeled continuous-time physics a real scanner would produce. Segmentation exists
+    ONLY to make repeated forward/adjoint calls cheap inside CG's iteration loop - that cost
+    pressure does not apply to a one-time y_ref generation, so there is no reason to approximate
+    there at all. This function is the "no reason to approximate" option: it evaluates every
+    phase term's exact closed form at every (voxel, ADC-sample) pair, no binning.
+
+    Reuses ctx's OWN exact phase-term objects (b0_term/concomitant_term/girf_term/gnl_term_*) -
+    these were never themselves approximations; SegmentedPhaseTerm.prepare() is what approximates
+    them for the NUFFT-based operator. girf_term (_GIRFTrajectoryErrorPhase) is included as an
+    ordinary phase term rather than displacing the NUDFT's own k-space grid locations - its own
+    docstring establishes these are an EXACT algebraic reformulation of each other (not two
+    different models, see linear_operator.py), so this keeps a single consistent "list of phase
+    terms" interface rather than needing a second encoding path for GIRF specifically.
+
+    Single-coil only in spa's patched ForwardOperator.forward (see _patch_girf_sim_for_device's
+    "coil_get"/"forward": "C = self.coil.get(...)[0]" always takes index 0) - looped here per
+    coil instead of patching that further, at the cost of recomputing total_phase() once per coil
+    (cheap relative to the O(N*T) NUDFT itself, which dominates regardless - not worth the added
+    complexity of caching it across coils for a one-time cost).
+    """
+    device = ctx["device"]
+    T = ctx["T"]
+    dt_s = ctx["dt_s"]
+    x_true = ctx["x_true"]
+    coil_map = ctx["coil_map"]
+
+    k_nominal_t = torch.from_numpy(ctx["k_nominal_raw"]).float().to(device)
+    dk_zero_t = torch.zeros(1, k_nominal_t.shape[0], T, device=device)
+
+    phase_terms = []
+    if config.b0:
+        phase_terms.append(ctx["b0_term"])
+    if config.concomitant:
+        phase_terms.append(ctx["concomitant_term"])
+    if config.gnl:
+        phase_terms.append(ctx["gnl_term_actual"] if config.girf else ctx["gnl_term_nominal"])
+    if config.girf:
+        phase_terms.append(ctx["girf_term"])
+
+    object_term = x_true * ctx["b1plus_map"] if config.b1plus else x_true
+
+    n_coils_actual = coil_map.shape[0] if n_coils is None else min(n_coils, coil_map.shape[0])
+    d_per_coil = []
+    for c in range(n_coils_actual):
+        rho_c = (object_term * coil_map[c]).detach().cpu().numpy().astype(np.complex64)
+        phantom = adapter.gmx.SpectralPhantom.single_component(
+            torch.from_numpy(rho_c).to(device), t2star_s=1e12, freq_hz=0.0)
+        op = adapter.gmx.ForwardOperator(ctx["positions"], k_nominal_t, dk_zero_t,
+                                         phase_terms=phase_terms)
+        result = op.forward(phantom, dt_s)
+        d_per_coil.append(result.d)
+        del phantom, op, result
+        if device != "cpu":
+            import gc
+            gc.collect()
+            torch.cuda.empty_cache()
+
+    return torch.stack(d_per_coil, dim=0).to(torch.complex128)   # (n_coils, T)
+
+
+def _dcf_weights(op: LinearMRIOperator) -> torch.Tensor:
+    """
+    Pipe-Menon density-compensation weights (T,) for op's own nominal trajectory - from
+    GriddingNUFFT's own density_weights (the same DCF scripts/spatial_physics_ablation.py already
+    uses for its own gridding reconstruction, reused here, not reimplemented).
+    """
+    coords = op._coords_for_nufft()
+    dcf_np = op.nufft.density_weights(coords)
+    return torch.from_numpy(dcf_np).to(device=op.device, dtype=torch.float64)   # (T,)
+
+
+def _dcf_weighted_system(op: LinearMRIOperator, y_ref: torch.Tensor, lam: float):
+    """
+    The standard non-Cartesian CG-SENSE conditioning trick (Pruessmann et al. 2001): reweight the
+    NORMAL EQUATIONS themselves by the density-compensation function D, i.e. solve
+    (A^H D A + lambda I) x = A^H D y instead of (A^H A + lambda I) x = A^H y. D is folded into
+    BOTH the operator and the right-hand side - this is NOT a nested PCG preconditioner (an
+    earlier version of this function wrongly passed A^H(D.A(r)) as cg_solve's `preconditioner=`,
+    which expects M^-1(r) to approximate A^-1(r); A^H D A instead approximates A itself, which
+    inverts the intended relationship and roughly SQUARES the operator's already-poor
+    conditioning instead of flattening it - confirmed empirically: R0_nominal, the one config
+    that should be trivial, got WORSE (NRMSE 0.78, unconverged) with that version than plain
+    unregularized CG). D targets non-uniform k-space SAMPLING DENSITY directly inside the system
+    being solved, which is the textbook form.
+
+    Returns (normal_op, rhs) ready for cg_solve(normal_op, rhs, ...) with no `preconditioner=`.
+    """
+    dcf = _dcf_weights(op).unsqueeze(0)   # (1, T), broadcasts over coils
+
+    def normal_op(v: torch.Tensor) -> torch.Tensor:
+        out = op.adjoint(dcf * op.forward(v))
+        if lam != 0.0:
+            out = out + lam * v
+        return out
+
+    rhs = op.adjoint(dcf * y_ref)
+    return normal_op, rhs
+
+
+def _add_measurement_noise(y: torch.Tensor, sigma_fraction: float = 0.01,
+                           seed: int = 0) -> torch.Tensor:
+    """
+    Complex Gaussian noise on k-space samples - matches Augmentrum's own convention
+    (augmentrum.sampling.kspace_sampling's KspaceSampler._add_kspace_noise: real and imaginary
+    parts each ~ N(0, sigma), added directly to k), reimplemented standalone here in plain torch
+    since that class's noise is tied to its own ops-backend/self.rng instance state, not reusable
+    as a bare function on an arbitrary (C,T) tensor.
+
+    Applied ONLY to the data-generating forward pass (y_ref = op_full.forward(x_true)) - the
+    reconstruction's own forward model (every op.forward/op.adjoint call inside CG) stays exactly
+    deterministic, matching "turn noise on for sampling, off for the recon forward model": the
+    reconstruction should not know the noise realization, only see its effect in the data it's
+    handed, exactly like a real scanner.
+
+    sigma_fraction: noise sigma as a fraction of y's own RMS magnitude (no real noise figure for
+    this synthetic coil array/sequence exists to calibrate against - this is a stand-in, not a
+    claimed real scanner noise level).
+    """
+    rms = torch.sqrt(torch.mean(torch.abs(y) ** 2))
+    sigma = sigma_fraction * rms
+    gen = torch.Generator(device=y.device).manual_seed(seed)
+    real = torch.randn(y.shape, generator=gen, device=y.device, dtype=torch.float64)
+    imag = torch.randn(y.shape, generator=gen, device=y.device, dtype=torch.float64)
+    return y + sigma * torch.complex(real, imag)
 
 
 CUMULATIVE_SERIES: List[Tuple[str, PhysicsConfig]] = [
@@ -171,7 +312,11 @@ def _snapshot_callback(snapshot_dir: Path, name: str, im_size: Tuple[int, int], 
     def _cb(iteration: int, x: torch.Tensor, residual: float):
         if iteration % every != 0:
             return
-        img = x.detach().cpu().numpy().reshape(*im_size)
+        # NOT a naive .reshape(*im_size) - x is flattened via RepoAdapter._flatten's
+        # ".T.reshape(-1)" convention, so turning it back into a 2D image needs the matching
+        # inverse (_unflatten_to_grid: ".reshape(ny,nx).T"), or it silently comes out transposed
+        # (invisible for a square image - no shape error, just the wrong orientation).
+        img = spa.RepoAdapter._unflatten_to_grid(x.detach().cpu().numpy(), im_size[0], im_size[1])
         np.savez_compressed(out / f"iter_{iteration:04d}.npz", image=img, residual=residual)
 
     return _cb
@@ -179,12 +324,21 @@ def _snapshot_callback(snapshot_dir: Path, name: str, im_size: Tuple[int, int], 
 
 def _reconstruct_one(name: str, config: PhysicsConfig, ctx: Dict, op_full: LinearMRIOperator,
                      y_ref: torch.Tensor, x_true: torch.Tensor, max_iter: int, rtol: float,
-                     lam: float, outdir: Path, snapshot_every: int) -> Dict:
+                     lam: float, outdir: Path, snapshot_every: int,
+                     precondition: bool = True) -> Dict:
     t_start = time.time()
     op = _operator_from_context(ctx, config)
-    rhs = op.adjoint(y_ref)
     callback = _snapshot_callback(outdir / "intermediate", name, ctx["im_size"], snapshot_every)
-    result = cg_solve(lambda v: op.normal(v, lam=lam), rhs, max_iter=max_iter, rtol=rtol,
+    if precondition:
+        normal_op, rhs = _dcf_weighted_system(op, y_ref, lam)
+    else:
+        normal_op, rhs = (lambda v: op.normal(v, lam=lam)), op.adjoint(y_ref)
+    # Warm start: rhs IS the density-compensated adjoint ("gridding") reconstruction already
+    # (A^H(D.y) when preconditioned) - the textbook CG-SENSE starting point, and free here since
+    # it's already computed. Different from the earlier ad hoc DCF-x0 experiment (CG_FITTING_
+    # STATUS.md) in one respect: that was tested BEFORE today's DCF-weighted-system/binning fixes,
+    # on top of the OLD unweighted operator - not a re-run of something already ruled out.
+    result = cg_solve(normal_op, rhs, x0=rhs.clone(), max_iter=max_iter, rtol=rtol,
                       callback=callback)
     elapsed = time.time() - t_start
 
@@ -196,7 +350,7 @@ def _reconstruct_one(name: str, config: PhysicsConfig, ctx: Dict, op_full: Linea
         native_final_residual=result.rel_residual_history[-1], iterations=result.n_iter,
         converged=result.converged, runtime_s=elapsed,
     )
-    img = x_hat.detach().cpu().numpy().reshape(*ctx["im_size"])
+    img = spa.RepoAdapter._unflatten_to_grid(x_hat.detach().cpu().numpy(), ctx["nx"], ctx["ny"])
     np.savez_compressed(outdir / f"recon_{name}.npz", image=img)
     print(f"[{name}] nrmse={row['nrmse']:.4f} true_model_residual={true_model_residual:.4f} "
          f"iters={result.n_iter} converged={result.converged} ({elapsed:.1f}s)", flush=True)
@@ -205,7 +359,7 @@ def _reconstruct_one(name: str, config: PhysicsConfig, ctx: Dict, op_full: Linea
 
 def _worker_run_subset(gpu_id: Optional[int], args_dict: dict, config_items: List[Tuple[str, dict]],
                        n_segments: int, max_iter: int, rtol: float, lam: float, outdir_str: str,
-                       snapshot_every: int) -> List[Dict]:
+                       snapshot_every: int, precondition: bool = True) -> List[Dict]:
     """
     Runs ONE GPU's assigned subset of reconstructions, in its own process (required for clean
     CUDA context isolation - each worker gets exactly one GPU via CUDA_VISIBLE_DEVICES, set
@@ -247,8 +401,8 @@ def _worker_run_subset(gpu_id: Optional[int], args_dict: dict, config_items: Lis
 
     gt = np.load(outdir / "ground_truth.npz")
     kr = np.load(outdir / "kspace_reference.npz")
-    x_true = torch.from_numpy(gt["x_true"].reshape(-1).astype(np.complex64)).to(ctx["device"])
-    y_ref = torch.from_numpy(kr["y_ref"].astype(np.complex64)).to(ctx["device"])
+    x_true = torch.from_numpy(gt["x_true"].reshape(-1).astype(np.complex128)).to(ctx["device"])
+    y_ref = torch.from_numpy(kr["y_ref"].astype(np.complex128)).to(ctx["device"])
 
     full_config = PC(b0=True, b1plus=True, girf=True, concomitant=True, gnl=True,
                     n_segments=n_segments)
@@ -258,14 +412,15 @@ def _worker_run_subset(gpu_id: Optional[int], args_dict: dict, config_items: Lis
     for name, cfg_kwargs in config_items:
         cfg = PC(n_segments=n_segments, **cfg_kwargs)
         rows.append(_reconstruct_one(name, cfg, ctx, op_full, y_ref, x_true, max_iter, rtol, lam,
-                                     outdir, snapshot_every))
+                                     outdir, snapshot_every, precondition=precondition))
     return rows
 
 
 def run_experiment(adapter, inputs, n_segments: int, max_iter: int, rtol: float, lam: float,
                    outdir: Path, snapshot_every: int = 0, parallel: bool = False,
                    gpu_ids: Optional[List[int]] = None, args_dict: Optional[dict] = None,
-                   only: Optional[List[str]] = None) -> Dict:
+                   only: Optional[List[str]] = None, precondition: bool = True,
+                   reference_model: str = "segmented") -> Dict:
     outdir.mkdir(parents=True, exist_ok=True)
 
     ctx = _prepare_context(adapter, inputs)
@@ -274,17 +429,38 @@ def run_experiment(adapter, inputs, n_segments: int, max_iter: int, rtol: float,
     full_config = PhysicsConfig(b0=True, b1plus=True, girf=True, concomitant=True, gnl=True,
                                 n_segments=n_segments)
     t0 = time.time()
+    if reference_model == "exact":
+        # Avoids the inverse crime of scoring reconstructions (which approximate off-resonance
+        # via SegmentedPhaseTerm, for CG-iteration speed) against data generated with that SAME
+        # approximation - see _generate_reference_exact's own docstring. This is a one-time cost
+        # (not paid per CG iteration), so there is no reason to approximate it.
+        y_ref = _generate_reference_exact(adapter, ctx, full_config, n_coils=ctx["coil_map"].shape[0])
+        print(f"[reference] y_ref generated with EXACT (brute-force NUDFT) full-physics model in "
+             f"{time.time()-t0:.1f}s", flush=True)
+    elif reference_model == "segmented":
+        y_ref = _operator_from_context(ctx, full_config).forward(x_true)
+        print(f"[reference] y_ref generated with SEGMENTED full-physics operator in "
+             f"{time.time()-t0:.1f}s (commits an inverse crime against every reconstruction "
+             f"below, which uses the same approximation - see --reference-model)", flush=True)
+    else:
+        raise ValueError(f"unknown reference_model {reference_model!r}, expected 'exact' or "
+                         f"'segmented'")
+    # The reconstruction operators (op_full used below for true_model_residual, and every
+    # per-config operator in _reconstruct_one) still use the fast segmented approximation
+    # regardless of reference_model - that approximation is for CG-iteration speed, which is a
+    # real cost the reconstruction side actually pays, unlike the one-time reference generation.
     op_full = _operator_from_context(ctx, full_config)
-    y_ref = op_full.forward(x_true)
-    print(f"[reference] y_ref generated with full-physics operator in {time.time()-t0:.1f}s",
-         flush=True)
+    y_ref = _add_measurement_noise(y_ref)   # noise on the SIMULATED ACQUISITION only - the
+                                            # reconstruction's own forward model stays noiseless/
+                                            # deterministic, exactly like a real scanner
 
     # Saved to disk and (if parallel) re-loaded by every worker, rather than each worker
     # recomputing its own copy - guarantees every reconstruction is scored against the EXACT
     # SAME y_ref regardless of which GPU/process ran it (handover section 11), rather than
     # relying on bit-for-bit reproducibility across independent CUDA kernel runs.
     np.savez_compressed(outdir / "ground_truth.npz",
-                        x_true=x_true.detach().cpu().numpy().reshape(ctx["im_size"]))
+                        x_true=spa.RepoAdapter._unflatten_to_grid(
+                            x_true.detach().cpu().numpy(), ctx["nx"], ctx["ny"]))
     np.savez_compressed(outdir / "kspace_reference.npz", y_ref=y_ref.detach().cpu().numpy())
 
     all_configs = CUMULATIVE_SERIES + LEAVE_ONE_OUT
@@ -309,7 +485,7 @@ def run_experiment(adapter, inputs, n_segments: int, max_iter: int, rtol: float,
         with ProcessPoolExecutor(max_workers=len(gpu_ids), mp_context=ctx_mp) as pool:
             futures = [
                 pool.submit(_worker_run_subset, gpu_id, args_dict, chunk, n_segments, max_iter,
-                           rtol, lam, str(outdir), snapshot_every)
+                           rtol, lam, str(outdir), snapshot_every, precondition)
                 for gpu_id, chunk in zip(gpu_ids, chunks) if chunk
             ]
             for fut in futures:
@@ -317,7 +493,7 @@ def run_experiment(adapter, inputs, n_segments: int, max_iter: int, rtol: float,
     else:
         for name, cfg in all_configs:
             rows.append(_reconstruct_one(name, cfg, ctx, op_full, y_ref, x_true, max_iter, rtol,
-                                         lam, outdir, snapshot_every))
+                                         lam, outdir, snapshot_every, precondition=precondition))
 
     # Re-order to match the canonical CUMULATIVE_SERIES + LEAVE_ONE_OUT sequence regardless of
     # which order parallel workers finished in.
@@ -347,7 +523,21 @@ def parse_args():
     p.add_argument("--n-segments", type=int, default=8)
     p.add_argument("--cg-max-iter", type=int, default=30)
     p.add_argument("--cg-rtol", type=float, default=1e-5)
-    p.add_argument("--cg-lambda", type=float, default=1e-6)
+    p.add_argument("--cg-lambda", type=float, default=0.02,
+                   help="Tikhonov regularization strength. Unregularized CG (near-zero lambda) "
+                        "is NOT standard practice for non-Cartesian/field-corrected CG-SENSE - it "
+                        "is also what produced the semi-convergence (NRMSE improves then "
+                        "degrades) seen in several leave-one-out configs. 0.02 is the best value "
+                        "found in an earlier single-coil-era sweep (see CG_FITTING_STATUS.md) and "
+                        "is a reasonable starting default, but has NOT been re-validated since "
+                        "the slice-consistency fix or the DCF preconditioner added here - treat it "
+                        "as a default to refine (e.g. via the discrepancy principle), not a final "
+                        "answer.")
+    p.add_argument("--no-precondition", dest="precondition", action="store_false",
+                   help="Disable the DCF (density-compensation) k-space preconditioner - the "
+                        "standard non-Cartesian CG-SENSE preconditioner (Pruessmann et al. 2001), "
+                        "on by default. Use this flag to A/B against unpreconditioned CG.")
+    p.set_defaults(precondition=True)
     p.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     p.add_argument("--seed", type=int, default=17)
     p.add_argument("--synthetic-b0-hz", type=float, default=90.0)
@@ -357,7 +547,14 @@ def parse_args():
     p.add_argument("--brainweb-subject", type=int, default=4)
     p.add_argument("--b0-map", type=str, default="auto")
     p.add_argument("--b1-map", type=str, default="auto")
-    p.add_argument("--rotate90-ccw", type=int, default=0)
+    p.add_argument("--rotate90-ccw", type=int, default=1,
+                   help="Default 1, not 0: matches scripts/spatial_physics_ablation.py's own "
+                        "established display convention (the ablation figures all session use "
+                        "--rotate90-ccw 1). Every orchestration script in scripts/ismrm/ calls "
+                        "this module's parse_args() without overriding this flag, so changing "
+                        "the default here fixes all of them at once - this was previously fixed "
+                        "manually, after the fact, on already-saved files; it should not need to "
+                        "be again.")
     p.add_argument("--slice-offset-mm", type=float, default=30.0,
                    help="Off-isocenter slice position (mm) - matches the ablation figure's own "
                         "default. At 0mm (isocenter) the concomitant-field term is analytically "
@@ -379,6 +576,23 @@ def parse_args():
     p.add_argument("--gpus", type=str, default=None,
                    help="Comma-separated GPU ids to use with --parallel (e.g. '0,1'). Defaults "
                         "to all visible CUDA devices (torch.cuda.device_count()).")
+    p.add_argument("--reference-model", choices=["exact", "segmented"], default="segmented",
+                   help="How y_ref (the simulated acquisition every reconstruction is scored "
+                        "against) is generated. 'segmented' (default - NOT yet 'exact', despite "
+                        "the inverse-crime argument for preferring it - see below) uses "
+                        "LinearMRIOperator's own SegmentedPhaseTerm approximation, the same one "
+                        "every reconstruction uses - an inverse crime (see "
+                        "_generate_reference_exact's docstring), but at least internally "
+                        "consistent/validated. 'exact' uses a brute-force per-sample NUDFT "
+                        "(spa.gmx.ForwardOperator) with every phase term evaluated at its exact "
+                        "closed form - NOT YET TRUSTWORTHY: a 2026-11-02 smoke test found it "
+                        "does not numerically agree with the segmented/GriddingNUFFT-based "
+                        "encode even in the trivial no-physics case (a confirmed ~osf*nx FFT-"
+                        "normalization scalar, PLUS an unresolved k-space-position-dependent "
+                        "phase discrepancy that persists after removing that scalar - image-"
+                        "domain NRMSE stays ~0.93-1.0, i.e. uncorrelated). Do not use 'exact' "
+                        "until that calibration gap is root-caused and a smoke test like the "
+                        "no-physics case above passes near machine precision.")
     p.add_argument("--only", type=str, default=None,
                    help="Comma-separated subset of reconstruction names to run (e.g. "
                         "'R0_nominal,R5_full'), skipping the rest of the usual 11. For "
@@ -392,6 +606,9 @@ def main():
     outdir = Path(args.outdir)
 
     inputs = spa.load_or_prepare_inputs(args)
+    outdir.mkdir(parents=True, exist_ok=True)
+    spa.save_inputs(inputs, outdir)   # anatomy/mask/b0_hz/b1_rel - needed by
+                                      # visualize_reconstructions.py, previously never saved here
     adapter = spa.RepoAdapter(
         Path(args.augmentrum_root).resolve() if args.augmentrum_root else None,
         Path(args.girfsim_root).resolve() if args.girfsim_root else None,
@@ -414,7 +631,8 @@ def main():
     run_experiment(adapter, inputs, n_segments=args.n_segments, max_iter=args.cg_max_iter,
                   rtol=args.cg_rtol, lam=args.cg_lambda, outdir=outdir,
                   snapshot_every=args.snapshot_every, parallel=bool(gpu_ids), gpu_ids=gpu_ids,
-                  args_dict=vars(args), only=only)
+                  args_dict=vars(args), only=only, precondition=args.precondition,
+                  reference_model=args.reference_model)
 
 
 if __name__ == "__main__":

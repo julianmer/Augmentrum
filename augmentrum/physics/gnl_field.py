@@ -411,4 +411,4 @@ class GradientNonlinearityPhase:
 
         phi = self._phi_basis @ self._q                                    # (N, T)
         device = positions.device if hasattr(positions, 'device') else 'cpu'
-        return torch.from_numpy(phi.astype(np.float32)).to(device)
+        return torch.from_numpy(phi.astype(np.float64)).to(device)

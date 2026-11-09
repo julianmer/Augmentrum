@@ -32,7 +32,34 @@ class PhysicsConfig:
                                 # k_nominal regardless of this flag (see class docstring)
     concomitant: bool = False
     gnl: bool = False
-    n_segments: int = 8
+    # 32, not 8: validated via augmentrum.reconstruction.segmented_phase.find_n_segments against
+    # the real B0 map/trajectory (scripts/ismrm/find_n_segments.py, run 2026-11-01) - under uniform
+    # binning, the B0-ONLY worst-case representation error (mask-restricted) drops 3.14 -> 2.03 ->
+    # 1.01 rad from 8 -> 16 -> 32 segments. The COMBINED (B0+concomitant+GNL+GIRF) term's worst
+    # case does NOT resolve this way - it plateaus at ~pi even at 128 segments, because binning by
+    # one scalar severity value can't fully separate multiple independently-varying phase sources
+    # superposed together (two voxels with different individual B0 vs GNL contributions can land
+    # at the same combined severity yet have very different true curves - a real limitation, see
+    # CG_FITTING_STATUS.md's future-work entry on joint/multi-dimensional binning). 32 is set from
+    # the metric that's actually responsive and tied to the config that mattered in practice
+    # (R1_b0, the historically divergent case) rather than chasing an unreachable combined-term
+    # target - re-run find_n_segments.py if the subject/field map/trajectory changes.
+    n_segments: int = 32
+    # "uniform" (equal severity-RANGE per bin), not "quantile" (equal POPULATION per bin):
+    # confirmed empirically (scripts/ismrm/check_segmentation_error.py) that this B0 field's
+    # severity distribution is heavily zero-inflated (>50% of voxels tied near 0 rad) with a long
+    # tail out to +-18 rad (the frontal-sinus hotspot) - quantile binning wastes most of its bins
+    # resolving the degenerate tied population and crushes the informative tail into 1-2 bins,
+    # pinning max representation error at exactly pi radians REGARDLESS of segment count (4
+    # through 128 all gave ~pi). Uniform binning actually responds to segment count on the same
+    # data (3.14 -> 2.03 -> 1.01 rad from 8 -> 16 -> 32 segments) because it allocates resolution
+    # by range, which is what a heavy-tailed field map needs.
+    binning: str = "uniform"
+    # Passed straight through to SegmentedPhaseTerm - see that class's own docstrings for what
+    # "adaptive"/"lsq" mean and why they exist (segmented_phase.py). Defaults preserve exactly the
+    # validated uniform/exact behavior above; these are opt-in alternatives to compare against it.
+    adaptive_tol: float = 0.3
+    representative: str = "exact"
 
 
 class _GIRFTrajectoryErrorPhase:
@@ -76,7 +103,7 @@ class _SumPhaseTerms:
             p = term.phase(positions, t)
             total = p if total is None else total + p
         if total is None:
-            return torch.zeros(positions.shape[0], t.numel(), device=t.device)
+            return torch.zeros(positions.shape[0], t.numel(), dtype=torch.float64, device=t.device)
         return total
 
 
@@ -130,7 +157,7 @@ class LinearMRIOperator:
 
         n = positions.shape[0]
         self.b1plus_map = (b1plus_map if b1plus_map is not None
-                           else torch.ones(n, dtype=torch.complex64, device=self.device))
+                           else torch.ones(n, dtype=torch.complex128, device=self.device))
 
         # coil_map: (N,) for single-coil (backward compatible - internally promoted to (1,N)) or
         # (C,N) for real multi-coil (handover section 6: "forward: C_c(r)*x(r); adjoint:
@@ -139,7 +166,7 @@ class LinearMRIOperator:
         # NUFFT call per segment rather than looping per-coil x per-segment (which would multiply
         # the already-dominant NUFFT cost by n_coils).
         coil_map = (coil_map if coil_map is not None
-                   else torch.ones(n, dtype=torch.complex64, device=self.device))
+                   else torch.ones(n, dtype=torch.complex128, device=self.device))
         if coil_map.ndim == 1:
             coil_map = coil_map.unsqueeze(0)
         self.coil_map = coil_map              # (C, N)
@@ -167,7 +194,9 @@ class LinearMRIOperator:
         if self._active_terms:
             combined = _SumPhaseTerms(self._active_terms)
             self.segmented = SegmentedPhaseTerm(n_segments=self.config.n_segments,
-                                                binning="quantile")
+                                                binning=self.config.binning,
+                                                adaptive_tol=self.config.adaptive_tol,
+                                                representative=self.config.representative)
             self.segmented.prepare(combined, self.positions, self.t)
         else:
             self.segmented = None
@@ -213,7 +242,7 @@ class LinearMRIOperator:
         if self.segmented is None:
             return self._nufft_forward(x_mod, coords)
 
-        d = torch.zeros(self.n_coils, T, dtype=torch.complex64, device=self.device)
+        d = torch.zeros(self.n_coils, T, dtype=torch.complex128, device=self.device)
         for l in range(self.config.n_segments):
             mask_l = self.segmented.bin_masks[l]
             if torch.count_nonzero(mask_l) == 0:
@@ -236,7 +265,7 @@ class LinearMRIOperator:
             x_c = self._nufft_adjoint(d, coords)
             return self._apply_sensitivity_adjoint(x_c)
 
-        x_c = torch.zeros(self.n_coils, n, dtype=torch.complex64, device=self.device)
+        x_c = torch.zeros(self.n_coils, n, dtype=torch.complex128, device=self.device)
         for l in range(self.config.n_segments):
             mask_l = self.segmented.bin_masks[l]
             if torch.count_nonzero(mask_l) == 0:

@@ -1,0 +1,19 @@
+{
+  "fullsampled": {
+    "iterations": 11,
+    "converged": true,
+    "runtime_s": 184.30756092071533,
+    "n_shots": 402,
+    "nrmse": 0.32805620590759843,
+    "nce": 50.9322431774474
+  },
+  "af2": {
+    "iterations": 11,
+    "converged": true,
+    "runtime_s": 101.85531735420227,
+    "n_shots": 200,
+    "nrmse": 0.32216624182717885,
+    "nce": 49.12179600214333
+  },
+  "sigma": 0.011343357491683435
+}

@@ -73,7 +73,7 @@ def test_representative_curve_matches_an_actual_voxel_in_its_bin():
         if seg.bin_masks[l].sum() == 0:
             continue   # empty bin - nothing to check
         assert seg.bin_masks[l, v] == 1.0
-        exact_curve = term.phase(positions[v:v + 1], t)[0]
+        exact_curve = term.phase(positions[v:v + 1], t)[0].to(torch.float64)
         stored_phase = torch.angle(seg.bin_phase_exp[l])
         torch.testing.assert_close(torch.remainder(exact_curve + torch.pi, 2 * torch.pi) - torch.pi,
                                    stored_phase, atol=1e-4, rtol=1e-4)

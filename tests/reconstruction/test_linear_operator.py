@@ -84,7 +84,7 @@ def _build_operator(config: PhysicsConfig, with_b1plus=False, with_girf=False):
         g = torch.Generator().manual_seed(3)
         b1plus_map = (0.8 + 0.4 * torch.rand(N, generator=g)) * torch.exp(
             1j * 2 * torch.pi * torch.rand(N, generator=g))
-        b1plus_map = b1plus_map.to(torch.complex64)
+        b1plus_map = b1plus_map.to(torch.complex128)
 
     b0_term = _LinearB0Phase() if config.b0 else None
     concomitant_term = _QuadraticPhase(scale=4.0) if config.concomitant else None
@@ -114,8 +114,8 @@ CONFIGS = {
 def test_adjoint_inner_product(name):
     op = _build_operator(CONFIGS[name])
     g = torch.Generator().manual_seed(42)
-    x = torch.randn(N, dtype=torch.complex64, generator=g)
-    y = torch.randn(T, dtype=torch.complex64, generator=g)
+    x = torch.randn(N, dtype=torch.complex128, generator=g)
+    y = torch.randn(T, dtype=torch.complex128, generator=g)
 
     lhs = _vdot(op.forward(x), y)
     rhs = _vdot(x, op.adjoint(y))
@@ -126,10 +126,10 @@ def test_adjoint_inner_product(name):
 def test_linearity():
     op = _build_operator(CONFIGS["full"])
     g = torch.Generator().manual_seed(11)
-    x1 = torch.randn(N, dtype=torch.complex64, generator=g)
-    x2 = torch.randn(N, dtype=torch.complex64, generator=g)
-    a = torch.tensor(0.7 - 0.2j, dtype=torch.complex64)
-    b = torch.tensor(-1.1 + 0.4j, dtype=torch.complex64)
+    x1 = torch.randn(N, dtype=torch.complex128, generator=g)
+    x2 = torch.randn(N, dtype=torch.complex128, generator=g)
+    a = torch.tensor(0.7 - 0.2j, dtype=torch.complex128)
+    b = torch.tensor(-1.1 + 0.4j, dtype=torch.complex128)
 
     lhs = op.forward(a * x1 + b * x2)
     rhs = a * op.forward(x1) + b * op.forward(x2)
@@ -147,13 +147,13 @@ def test_adjoint_inner_product_multi_coil():
     n_coils = 4
 
     g = torch.Generator().manual_seed(21)
-    coil_map = torch.zeros(n_coils, N, dtype=torch.complex64)
+    coil_map = torch.zeros(n_coils, N, dtype=torch.complex128)
     for c in range(n_coils):
         center = (torch.rand(2, generator=g) - 0.5)
         r2 = (positions[:, 0] - center[0]) ** 2 + (positions[:, 1] - center[1]) ** 2
         mag = torch.exp(-r2 / 0.3)
         phase = torch.atan2(positions[:, 1] - center[1], positions[:, 0] - center[0])
-        coil_map[c] = (mag * torch.exp(1j * phase)).to(torch.complex64)
+        coil_map[c] = (mag * torch.exp(1j * phase)).to(torch.complex128)
     rss = torch.sqrt((coil_map.abs() ** 2).sum(dim=0, keepdim=True)).clamp(min=1e-8)
     coil_map = coil_map / rss   # RSS-normalized, matching augmentrum's own MapSource convention
 
@@ -167,8 +167,8 @@ def test_adjoint_inner_product_multi_coil():
 
     assert op.n_coils == n_coils
     g2 = torch.Generator().manual_seed(43)
-    x = torch.randn(N, dtype=torch.complex64, generator=g2)
-    y = torch.randn(n_coils, T, dtype=torch.complex64, generator=g2)
+    x = torch.randn(N, dtype=torch.complex128, generator=g2)
+    y = torch.randn(n_coils, T, dtype=torch.complex128, generator=g2)
 
     d = op.forward(x)
     assert d.shape == (n_coils, T)
@@ -184,7 +184,7 @@ def test_single_coil_matches_multi_coil_with_one_channel():
     positions, coords, t = _make_positions_and_trajectory()
     nufft = GriddingNUFFT(IM_SIZE, osf=2.0)
     g = torch.Generator().manual_seed(5)
-    coil_1d = torch.exp(1j * torch.rand(N, generator=g) * 2 * torch.pi).to(torch.complex64)
+    coil_1d = torch.exp(1j * torch.rand(N, generator=g) * 2 * torch.pi).to(torch.complex128)
 
     op_1d = LinearMRIOperator(positions=positions, t=t, k_nominal=coords, gridding_nufft=nufft,
                               im_size=IM_SIZE, coil_map=coil_1d, config=PhysicsConfig()).prepare()
@@ -192,7 +192,7 @@ def test_single_coil_matches_multi_coil_with_one_channel():
                               im_size=IM_SIZE, coil_map=coil_1d.unsqueeze(0),
                               config=PhysicsConfig()).prepare()
 
-    x = torch.randn(N, dtype=torch.complex64, generator=g)
+    x = torch.randn(N, dtype=torch.complex128, generator=g)
     d1, d2 = op_1d.forward(x), op_2d.forward(x)
     torch.testing.assert_close(d1, d2)
 
@@ -200,8 +200,8 @@ def test_single_coil_matches_multi_coil_with_one_channel():
 def test_normal_operator_hermitian_and_psd():
     op = _build_operator(CONFIGS["full"])
     g = torch.Generator().manual_seed(99)
-    x1 = torch.randn(N, dtype=torch.complex64, generator=g)
-    x2 = torch.randn(N, dtype=torch.complex64, generator=g)
+    x1 = torch.randn(N, dtype=torch.complex128, generator=g)
+    x2 = torch.randn(N, dtype=torch.complex128, generator=g)
 
     lhs = _vdot(op.normal(x1), x2)
     rhs = _vdot(x1, op.normal(x2))

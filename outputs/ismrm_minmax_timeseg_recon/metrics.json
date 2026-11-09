@@ -1,0 +1,8 @@
+{
+  "nrmse": 0.42987410136423554,
+  "iterations": 16,
+  "converged": true,
+  "runtime_s": 766.0840668678284,
+  "L_per_shot": 32,
+  "cg_lambda": 0.1
+}

@@ -1,0 +1,11 @@
+{
+  "chosen_lambda": 0.1,
+  "n_segments": 32,
+  "binning": "uniform",
+  "sweep_configs": [
+    "R0_nominal",
+    "R1_b0",
+    "leaveout_girf",
+    "R5_full"
+  ]
+}

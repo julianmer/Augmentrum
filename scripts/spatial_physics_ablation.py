@@ -806,7 +806,7 @@ class _MultiShotConcomitantPhase:
         basis = concomitant_field_basis(positions_np)       # (N, 4)
         phi = basis @ self.coeffs                             # (N, T_total)
         device = positions.device if hasattr(positions, 'device') else 'cpu'
-        return torch.from_numpy(phi.astype(np.float32)).to(device)
+        return torch.from_numpy(phi.astype(np.float64)).to(device)
 
 
 class _MultiShotStaticOffResonancePhase:
@@ -837,7 +837,7 @@ class _MultiShotStaticOffResonancePhase:
     def __init__(self, freq_map_hz, n_shots: int, samples_per_shot: int, dt: float):
         import torch
         self.freq_map_hz = freq_map_hz
-        t_shot = torch.arange(samples_per_shot, dtype=torch.float32) * dt
+        t_shot = torch.arange(samples_per_shot, dtype=torch.float64) * dt
         self.t_local = t_shot.repeat(n_shots)   # (T,) - resets to 0 every samples_per_shot samples
 
     def phase(self, positions, t):
@@ -871,7 +871,12 @@ class RepoAdapter:
     def __init__(self, augmentrum_root: Optional[Path], girfsim_root: Optional[Path],
                 outdir: Optional[Path] = None, field_strength_t: float = 3.0,
                 gnl_coefficient_scale: float = 1.0, slice_offset_m: float = 0.0,
-                device: str = 'auto'):
+                device: str = 'auto', n_shots: Optional[int] = None):
+        # Override for get_spiral()'s own hardcoded n_shots=200 - needed because 200 shots is a
+        # FIXED constant independent of matrix size, so it silently stops being ~Nyquist-sampled
+        # at higher matrix (confirmed: ~1.26x undersampled at matrix=80, ~2.0x at matrix=128 -
+        # azimuthal gap at kmax vs 1/FOV). None preserves the original hardcoded behavior.
+        self._n_shots_override = n_shots
         self.augmentrum_root = augmentrum_root
         self.girfsim_root = girfsim_root
         self.seq_cache_dir = Path(outdir) if outdir is not None else Path('/tmp')
@@ -963,8 +968,10 @@ class RepoAdapter:
 
         fov_mm = fov_m * 1000.0
         system = build_system('generic_3T', grad_raster_time=dt_s)
-        # Explicit, user-specified shot count (200 interleaves x 455 samples/shot).
-        n_shots = 200
+        # Explicit, user-specified shot count (200 interleaves x 455 samples/shot) unless
+        # overridden (see RepoAdapter.__init__'s own n_shots docstring - 200 is NOT automatically
+        # Nyquist-sampled at every matrix size).
+        n_shots = self._n_shots_override if self._n_shots_override is not None else 200
         samples_per_shot = 455
         # Spoiled spiral GRE (mrs_seq.imaging.build_spiral_gre), not STEAM: this figure is a pure
         # SPATIAL ablation (no real spectral dimension - the phantom is built with t2star_s=1e12,

@@ -128,3 +128,126 @@ case specifically, since the current 9 adjoint tests are all single-coil.
   conditioning one) but still owed a real answer before any segment count is treated as final.
 
 None of this is committed. Ask before committing (standing policy, unchanged).
+
+## 2026-11-01 update: two more real bugs found and fixed, segment-count question answered
+
+Picking up from "suggested next steps" above - multi-coil (step 1-2) was already done earlier
+(see commit history) and substantially helped but did not fully resolve the instability. Two
+more root causes were found and fixed this session, going further down the "suggested next
+steps" list (steps 4-5):
+
+### Bug: preconditioner implemented backwards (step 4, now resolved)
+
+First attempt at a preconditioner wired `precond(r) = A^H(D . A(r))` into `cg_solve`'s
+`preconditioner=` argument, which expects `M^-1(r) ≈ A^-1(r)` (an approximate INVERSE).
+`A^H D A` approximates `A` itself (not its inverse) - feeding it into PCG's update formulas
+doesn't flatten the operator's eigenvalue spectrum (what a real preconditioner does), it
+roughly SQUARES the already-poor conditioning, since PCG's convergence rate scales with
+`sqrt(cond(M^-1 A))`. Confirmed empirically: R0_nominal (the one config with NO missing
+physics, which should be trivial) came back WORSE (NRMSE 0.78, unconverged after 100
+iterations) than plain unregularized CG.
+
+Fix: the standard non-Cartesian DCF conditioning trick (Pruessmann et al. 2001) is NOT a nested
+PCG preconditioner at all - it's a reweighted-normal-equations reformulation. Solve
+`(A^H D A + lambda I) x = A^H D y` directly (D folded into both the operator and the
+right-hand side), not the unweighted system with D as a side preconditioner. See
+`_dcf_weighted_system()` in `scripts/ismrm/figure_physics_informed_cg.py`. Confirmed fixed:
+R1_b0 (the worst-case config throughout this whole investigation) now CONVERGES cleanly
+(NRMSE 0.285, 27 iterations) - better than the earlier multi-coil + regularization-only result
+(0.393) and incomparably better than the original single-coil divergence (2.3-3.0).
+
+Side effect, expected not alarming: `A^H D A` has a different overall scale than `A^H A`, so the
+`lam` value tuned for the old unweighted system is no longer correctly scaled - R0_nominal's
+NRMSE got WORSE (0.74 vs ~0.32 before) under the same `lam=0.02` purely because it's now
+over-regularized relative to the new operator's scale, not because anything is broken. Lambda
+needs re-tuning against the new system (see Future Work).
+
+### Bug: segment-count question finally answered - it was never 8, it was the BINNING SCHEME (step 5, now resolved)
+
+`max_abs_representation_error` existed but had never been run against the real B0 map/trajectory
+(`scripts/ismrm/check_segmentation_error.py`, built this session). Result: max representation
+error was pinned at EXACTLY pi radians for n_segments = 4, 8, 16, 32, 64, AND 128 - i.e. more
+bins did not help at all, which is a smoking gun that something structural was wrong, not just
+"needs more resolution."
+
+Root cause: `LinearMRIOperator.prepare()` hardcoded `binning="quantile"` (equal POPULATION per
+bin). The real B0 severity distribution is heavily zero-inflated (>50% of voxels - background air
+plus most of the brain - tied near 0 rad) with a long tail to +-18 rad (the frontal-sinus
+hotspot). Quantile binning can't allocate separate bins within a massive tied population, so it
+wastes nearly all its bins resolving voxels that don't need resolving, crushing the informative
+tail into 1-2 bins regardless of how many bins exist in total.
+
+Fix: `PhysicsConfig.binning` (new field, default `"uniform"`) - equal severity-RANGE bins, which
+actually responds to segment count on the same data (3.14 -> 2.03 -> 1.01 rad from 8 -> 16 -> 32
+segments). Also added mask-restriction (`SegmentedPhaseTerm.prepare(..., mask=...)` and
+`.max_abs_representation_error(..., mask=...)`): bin edges and reported error are now computed
+over brain voxels only, since background/air carries no real signal and shouldn't influence
+whether a segment count is judged adequate.
+
+Also added `augmentrum.reconstruction.segmented_phase.find_n_segments()`: doubles n_segments
+from a minimum until mask-restricted max error drops under a tolerance, or a max is hit. This is
+the actual data-driven, error-bound-based way classical frequency-segmented off-resonance
+correction literature picks a segment count (not a round number). It's expensive (one full
+(N,T) phase evaluation per n_segments tried), so it's meant to be run ONCE per subject/field-map/
+trajectory (`scripts/ismrm/find_n_segments.py`), with the result cached as the new
+`PhysicsConfig.n_segments` default - not re-run on every pipeline invocation.
+
+**Run against our real matrix=128 field maps/trajectory (2026-11-01)**: the COMBINED
+(B0+concomitant+GNL+GIRF) term's worst-case error does NOT resolve by adding segments - it
+plateaus at ~pi radians even at 128 segments (the search cap), mask-restricted, under uniform
+binning. This is a genuine, different limitation from the quantile-binning bug above: binning by
+ONE scalar severity value can't fully separate multiple independently-varying phase sources
+superposed together - two voxels with very different individual B0 vs GNL contributions can land
+at the same COMBINED severity (their sum) yet have very different true per-term curves, and no
+amount of additional 1-D bins fixes that. See "Future work" below (joint/multi-dimensional
+binning) for the real fix.
+
+Given that, `n_segments=32` was chosen instead from the B0-ONLY worst-case curve (which DOES
+respond to segment count: 3.14 -> 2.03 -> 1.01 rad from 8 -> 16 -> 32 segments) - the metric that
+is both actually responsive AND tied to the config that mattered in practice (R1_b0, the
+historically divergent case), rather than chasing an unreachable combined-term target. Supporting
+evidence this is reasonable: R5_full (the combined-term config) has consistently had the BEST
+empirical NRMSE of all 11 configs across every test run this session (0.095-0.22) despite its
+theoretical worst-case bound looking bad - strongly suggesting the residual combined-term error is
+concentrated in a handful of outlier (voxel, time) pairs that don't dominate real image quality,
+not something uniformly degrading the whole reconstruction. Set as `PhysicsConfig.n_segments`'s
+new default (was 8).
+
+## Future work (not started - do not attempt without discussing scope first)
+
+- **Adaptive/recursive-bisection binning**: instead of uniform (equal RANGE) or quantile (equal
+  POPULATION), recursively split whichever bin currently has the largest internal representation
+  error until all bins are under a tolerance. Should concentrate resolution right at the
+  hotspot's edge (where phase changes fastest) rather than spreading it evenly across the full
+  range the way plain uniform binning does - likely beats uniform at the same segment count, but
+  is a real algorithm change, not a one-line fix.
+- **Min-max/least-squares segmented interpolation** (Fessler & Sutton 2003, "Noll et al."
+  frequency-segmented off-resonance correction's gold-standard form): instead of "bin, then use
+  one representative voxel's exact curve," fit each segment's temporal basis via least-squares/
+  Chebyshev minimax directly against the true distribution of field values present. Provably
+  better than any histogram-style (uniform/quantile/adaptive-bisection) binning for a given
+  segment count, but is an architectural change to `SegmentedPhaseTerm` (representative curves
+  stop being "one real voxel's phase" and become a fitted basis), not a parameter change.
+- **Joint/multi-dimensional binning for combined phase terms**: confirmed this session that
+  binning the COMBINED (B0+concomitant+GNL+GIRF) phase term by a single scalar severity (their
+  sum's signed phase) cannot resolve worst-case error below ~pi radians no matter how many
+  segments are used - two voxels with different individual per-term contributions can land at the
+  same combined severity. Fix would bin by a small tuple of per-term severities (e.g. quantized
+  (B0, GNL) severity) rather than one scalar, trading more segments for actually-separable bins.
+  Not attempted - R5_full's own good empirical NRMSE suggests this may not matter much in
+  practice, but it's unverified why it doesn't matter, just observed that it doesn't.
+- **Toeplitz embedding** for `A^H A` (or now `A^H D A`): precompute the normal operator's kernel
+  once via FFT, replacing the explicit per-segment forward+adjoint NUFFT pair inside every CG
+  iteration with a single fast convolution. Pure performance optimization, orthogonal to
+  everything above - deliberately NOT started until the correctness-side fixes in this file are
+  validated with a full ablation re-run (optimizing a not-yet-validated model's speed is
+  premature).
+
+## Still open after this update
+
+- `cg-lambda` needs re-tuning against the new `A^H D A`-scaled system - the `0.02` default
+  predates both the preconditioner fix and the uniform-binning fix and should not be treated as
+  final (see the sweep this session is running to replace it).
+- The full 11-reconstruction (6 cumulative + 5 leave-one-out) ablation has NOT yet been re-run
+  with all of today's fixes combined (DCF-weighted system, uniform binning, validated
+  n_segments) - everything validated so far is on isolated R0_nominal/R1_b0 probes only.
