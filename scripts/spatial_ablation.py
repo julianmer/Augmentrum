@@ -45,8 +45,12 @@ import train_deep_er as deep_er
 MODELS = {'deep-er': 1e-5, 'varnet': 1e-3, 'diffusion': 1e-4, 'unet': 1e-3}
 #: The spatial conditions: none, each of Augmentrum's transforms alone (sizes in the Deep-ER
 #: script's SPATIAL), all of them, and Deep-ER's own augmentation in image space (its PAUL);
-#: all-image and paul-object put Augmentrum's in Deep-ER's place and Deep-ER's in Augmentrum's.
-SPATIAL = ('none',) + deep_er.SPATIAL_KINDS + ('all', 'paul', 'all-image', 'paul-object')
+#: all-image and paul-object put Augmentrum's in Deep-ER's place and Deep-ER's in Augmentrum's;
+#: sampling (--fixed-scans only) is none with the scan's dropped shots drawn anew every pull, the
+#: k-space analogue of the single-voxel study's coil and transient sampling; shift (--fixed-scans
+#: only) is the interpolation control, a translation within a voxel (the Deep-ER script's SHIFT).
+SPATIAL = ('none',) + deep_er.SPATIAL_KINDS + ('all', 'paul', 'all-image', 'paul-object',
+                                               'sampling', 'shift')
 #: What this study fixes of the Deep-ER script's acquisition: no spectral augmentation, and the
 #: target is the input's own scan fully sampled, the challenge's noise in its coil images, so in
 #: the input and the target alike.
@@ -300,12 +304,15 @@ def train_loss(model, loss_func, batch, amp: bool, spectral: bool = False):
 def deep_er_args(args) -> argparse.Namespace:
     """*args* as the Deep-ER script's pipeline and evaluation read them."""
     paul = args.spatial in ('paul', 'paul-object')
+    sampling = args.spatial == 'sampling'
     return argparse.Namespace(**{**vars(args), **DEEP_ER_SETTINGS, 'crop_t': args.crop_t,
                                  'target': args.target,
                                  # the noise-free target gets the noise in the input (INPUT_NOISE)
                                  'noise': args.target == 'truth',
-                                 'spatial': 'none' if paul else args.spatial.removesuffix('-image'),
-                                 'paul': paul, 'swap': args.spatial in ('all-image', 'paul-object')})
+                                 'spatial': 'none' if paul or sampling
+                                 else args.spatial.removesuffix('-image'),
+                                 'paul': paul, 'swap': args.spatial in ('all-image', 'paul-object'),
+                                 'free_masks': sampling})
 
 
 def run_name(args) -> str:
@@ -314,8 +321,11 @@ def run_name(args) -> str:
     scale = '' if args.scale == 'timepoint' else f"_{args.scale}scale"
     loss = '' if args.loss == 'mse+ssim' else f"_{args.loss}"
     acc = '' if (args.acc_low, args.acc_high) == (4, 4) else f"_acc{args.acc_low}-{args.acc_high}"
+    fixed = '_fixed' if args.fixed_scans else ''
+    fixed += ''.join(f"-{part}" for part in args.free)
+    fixed += '_sinc' if args.interpolation == 'sinc' else ''
     return (f"{args.model}_{args.spatial}_{args.trajectory}_n{args.train}_s{args.seed}"
-            f"{crop}{target}{scale}{loss}{acc}")
+            f"{crop}{target}{scale}{loss}{acc}{fixed}")
 
 
 def train(args):
@@ -360,7 +370,8 @@ def train(args):
     args.lr = args.lr or MODELS[args.model]
     (out_dir / 'config.json').write_text(json.dumps(
         {'args': vars(args),
-         'settings': {k: getattr(settings, k) for k in (*DEEP_ER_SETTINGS, 'crop_t', 'target')}
+         'settings': {k: getattr(settings, k) for k in (*DEEP_ER_SETTINGS, 'crop_t', 'target',
+                                                        'fixed_scans', 'free_masks', 'free')}
          | {'scale': args.scale, 'loss': args.loss},
          'spatial': deep_er.SPATIAL,
          'paul': deep_er.PAUL, 'evaluation': deep_er.EVALUATION}, indent=2, default=str))
@@ -462,6 +473,8 @@ def grid(parser, args):
     common = deep_er.passed_on(parser, args)
     for model in MODELS:
         for spatial in SPATIAL:
+            if spatial in ('sampling', 'shift') and not args.fixed_scans:
+                continue
             out = Path(args.out_dir) / run_name(argparse.Namespace(
                 **{**vars(args), 'model': model, 'spatial': spatial}))
             if deep_er.finished(out, args.steps):
@@ -520,6 +533,9 @@ def main():
                         help="One of Augmentrum's spatial transforms, all of them, or paul: "
                              "Deep-ER's own augmentation, in image space; all-image and "
                              "paul-object swap the two places.")
+    parser.add_argument('--interpolation', choices=('linear', 'sinc'), default='linear',
+                        help="How the spatial transforms read between the voxels: linear blends "
+                             "the neighbours and their noise away; sinc keeps the noise level.")
     parser.add_argument('--trajectory', choices=sorted(deep_er.TRAJECTORIES),
                         default='eccentric-stack')
     parser.add_argument('--trajectories', type=int, default=19,
@@ -549,6 +565,14 @@ def main():
                         help="What the volumes are scaled by: each timepoint's input maximum "
                              "(Deep-ER) or the pull's, so the noise-only tail of the FID stays "
                              "small in the loss.")
+    parser.add_argument('--fixed-scans', action='store_true',
+                        help="One acquired scan per training subject, as in vivo data: coils, "
+                             "noise, baseline, trajectory and mask drawn once per subject, the "
+                             "spatial transforms on the noisy scan (the Deep-ER script's "
+                             "--fixed-scans; --target noisy).")
+    parser.add_argument('--free', nargs='+', choices=deep_er.FREE, default=(),
+                        help="With --fixed-scans: these parts of the scan still drawn anew "
+                             "every pull (the ladder from acquired scans to the simulation).")
     parser.add_argument('--crop-t', type=int, default=None,
                         help="Train on the first this many FID timepoints only (the metabolite "
                              "signal lives there); validation and test stay on the whole FID.")
@@ -571,6 +595,10 @@ def main():
                              "no training.")
 
     args = parser.parse_args()
+    if args.spatial in ('sampling', 'shift') and not args.fixed_scans:
+        parser.error(f"--spatial {args.spatial} is a --fixed-scans condition.")
+    if args.free and not args.fixed_scans:
+        parser.error("--free names parts of a --fixed-scans scan.")
     if args.model is None and not args.dry_run:
         grid(parser, args)
     else:

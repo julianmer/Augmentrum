@@ -60,11 +60,12 @@ from augmentrum.augmentation.noise import Noise
 from augmentrum.augmentation.spatial_augmentations import SpatialAugmentations
 from augmentrum.core import Backend
 from augmentrum.core.base_module import BaseModule, Tap
-from augmentrum.core.pipeline import AugmentationPipeline
+from augmentrum.core.pipeline import AugmentationPipeline, child_seed
 from augmentrum.dataset.mrsi_challenge import MRSIChallengeData, MRSIChallengeDataModule
 from augmentrum.processing.domain import Domain
 from augmentrum.sampling.coil_sampling import Birdcage, CoilSampler
 from augmentrum.sampling.kspace_sampling import KspaceUndersampling
+from nifti_mrs_plus.random import SeedGenerator
 
 
 ####################################################################################################
@@ -139,6 +140,10 @@ PAUL = dict(
     max_random_angle_deg=float(np.degrees(0.3)), translation_mm=20.0,
     zoom_min=0.8, zoom_max=1.2,
 )
+#: The interpolation control (spatial_ablation.py's shift): a translation within a voxel in every
+#: pull (1/64 of each axis: one voxel in plane, half a voxel through it), which smooths the scan as
+#: any warp does and leaves the geometry alone.
+SHIFT = dict(kinds=('translation',), prob=1.0, translation_frac=1 / 64)
 #: The challenge's matrix, for the translation in millimetres.
 MATRIX = (64, 64, 32)
 #: The brain, where the noise-free signal's amplitude over a pull exceeds this fraction of its
@@ -157,6 +162,12 @@ RANGES = dict(
 #: and the target alike (Deep-ER's own k-space noise), drawn per pull, as the SD per image
 #: component it gives the coil-combined input (put into the coil images by COIL_PER_IMAGE_SIGMA).
 INPUT_NOISE = (0.0, 2.0e-3)
+#: --fixed-scans: one acquired scan per training subject, as in vivo data would be: its receive
+#: array, noise, baseline, trajectory and undersampling pattern are drawn once, from this root seed
+#: and the subject's index, where the chain otherwise draws them anew in every pull.
+SCAN_SEED = 1
+#: --free: the parts of a fixed scan that can be drawn anew every pull all the same.
+FREE = ('noise', 'baseline', 'coils')
 
 #: Fixed validation and test inputs: one root seed, one acceleration each and
 #: evenly spaced timepoints, independent of the run's own seed and condition.
@@ -207,29 +218,52 @@ def build_pipeline(args, device, keep_all: bool = False) -> AugmentationPipeline
     channel, the coils voxel by voxel, the k-space mask the same for every
     spectral point — so only the drawn ones go through them. keep_all
     passes the whole FID on (the preview).
+
+    --fixed-scans makes the chain a training set of one acquired scan per
+    subject: its baseline, coils, noise, trajectory and (without --free-masks)
+    mask are the subject's own in every pull (SCAN_SEED), and the spatial
+    transforms act on the noisy scan before the acquisition, as augmentation
+    of acquired data can (MRAugment, Fabian et al. 2021), not on the object.
     """
     kinds = SPATIAL_KINDS if args.spatial == 'all' else \
         (() if args.spatial == 'none' else (args.spatial,))
     field = FieldMap(args.data_dir, subjects(args)['train'], 'clean')
-    augmentrum = dict(kinds=kinds, **SPATIAL) if kinds else None
+    scans = field if args.fixed_scans else None
+    if scans is not None and args.target != 'noisy':
+        raise ValueError("--fixed-scans trains on acquired scans, whose noise is in the target: "
+                         "--target noisy.")
+    augmentrum = SHIFT if args.spatial == 'shift' else \
+        (dict(kinds=kinds, **SPATIAL) if kinds else None)
     paul = PAUL if args.paul else None
+    augmentrum, paul = (kw and dict(kw, interpolation=args.interpolation)
+                        for kw in (augmentrum, paul))
     # --swap: Deep-ER's transforms before the coils, Augmentrum's after the reconstruction
     before, after = (paul, augmentrum) if args.swap else (augmentrum, paul)
+    sampler = TimepointSampler(None if keep_all else args.n_timepoints)
+    coil_kwargs = dict(mode='synthesize', n_coils=args.n_coils, source=CachedBirdcage())
+    # --free: these parts of the scan are drawn anew every pull, as without --fixed-scans
+    kept = {part: None if part in args.free else scans for part in FREE}
+    coils = ScanCoils(scans, **coil_kwargs) if kept['coils'] is not None else \
+        CoilSampler(seed=args.seed, **coil_kwargs)
+    acquisition = acquisition_step(args, (args.acc_low, args.acc_high), scans=scans,
+                                   free_masks=args.free_masks)
     spatial = [SpatialTransforms(field=field, **before)] if before else []
-    coils = CoilSampler(mode='synthesize', n_coils=args.n_coils, source=CachedBirdcage(),
-                        seed=args.seed)
-    acquisition = acquisition_step(args, (args.acc_low, args.acc_high))
+    scan_spatial = []
+    if scans is not None and spatial:                 # on the acquired scan, not the object
+        spatial, scan_spatial = [], [ScanTransforms(coils, field=field, **before)]
+    noise = [ScanNoise(scans, sampler)] if kept['noise'] is not None else acquisition_noise(args)
 
     steps = [
         field,                                                    # its B0 map (make_batch)
         ToDevice(device),                                         # 0. one volume to the GPU,
         ChallengeMM(field),                                       #    the challenge's MM added
-        ChallengeBaseline(),                                      #    and its baseline
+        ChallengeBaseline(scans=kept['baseline']),                           #    and its baseline
         *spectral_steps(args.arm),                                # 1. augment the spectra
-        TimepointSampler(None if keep_all else args.n_timepoints),# 2. keep what is trained on
+        sampler,                                                  # 2. keep what is trained on
         *spatial,                                                 # 3. augment the object
         coils,                                                    # 4. receive array
-        *acquisition_noise(args),                                 # 5. --target noisy: in both
+        *noise,                                                   # 5. --target noisy: in both
+        *scan_spatial,                                            #    --fixed-scans: the scan
         acquisition,                                              # 6. TARGET (--target),
                                                                   #    INPUT undersampled
         *([ImageSpaceTransforms(acquisition, coils, field=field,  # 7. --paul: both, as
@@ -250,6 +284,15 @@ def acquisition_noise(args, seed=None):
     the noise.
     """
     return [Noise(sigma=ACQUISITION_SIGMA, seed=seed)] if args.target == 'noisy' else []
+
+
+def scan_rng(scans: 'FieldMap', *key) -> SeedGenerator:
+    """
+    The draws of the pull's subject's own scan (--fixed-scans): a child of
+    SCAN_SEED by the subject's index and *key*, so every pull of the subject
+    draws the same.
+    """
+    return SeedGenerator(child_seed(SCAN_SEED, (int(scans.index_[0]), *key)))
 
 
 def eval_pipeline(args, device, field: 'FieldMap', n_timepoints: int, acc: float,
@@ -280,10 +323,13 @@ def eval_pipeline(args, device, field: 'FieldMap', n_timepoints: int, acc: float
 
 
 def acquisition_step(args, accelerations, traj_seed=None, sigma_k=None,
-                     seed=None) -> 'Acquisition':
+                     seed=None, scans: 'FieldMap' = None,
+                     free_masks: bool = False) -> 'Acquisition':
     """
     The acquisition. Its trajectory and mask are placed anew on every call unless it
-    gets a seed of its own: training leaves them free, the fixed sets pin them.
+    gets a seed of its own: training leaves them free, the fixed sets pin them, and
+    *scans* (--fixed-scans) makes them the pull's subject's own, the mask too unless
+    *free_masks*.
     *sigma_k* replaces the run's noise, --noise's included, with k-space noise on the input's
     samples; *seed* pins that noise.
     """
@@ -301,7 +347,7 @@ def acquisition_step(args, accelerations, traj_seed=None, sigma_k=None,
         noise_sigma_k=0.0 if args.target == 'noisy' else
         args.noise_sigma_k if sigma_k is None else sigma_k,
         pixdim=MRSIChallengeDataModule.VOXEL_MM,
-        us_seed=traj_seed, seed=seed,
+        us_seed=traj_seed, seed=seed, scans=scans, free_masks=free_masks,
         **trajectory,
     )
 
@@ -332,17 +378,22 @@ class Acquisition(KspaceUndersampling):
     the input's samples only; *shared_sigma* draws --noise's level per call
     for the coil images, a realisation in the target and the input alike.
     The target is kept in "last_target_". A *seed* pins the module's own draws
-    (its noise), which a pipeline seed then leaves alone.
+    (its noise), which a pipeline seed then leaves alone. *scans* (a FieldMap,
+    --fixed-scans) makes the trajectory and the mask the pull's subject's own,
+    the same in every pull; with *free_masks* the trajectory alone, and the
+    dropped shots are drawn anew every call (retrospective undersampling).
     """
 
     def __init__(self, accelerations, shared_sigma=(0.0, 0.0), trajectories: int = 0,
-                 patterns: int = 0, band_target: bool = False, seed=None, **kwargs):
+                 patterns: int = 0, band_target: bool = False, seed=None,
+                 scans: 'FieldMap' = None, free_masks: bool = False, **kwargs):
         super().__init__(acceleration_factor=1.0, **kwargs)
         self.accelerations = accelerations
         self.shared_sigma = shared_sigma
         self.trajectories = trajectories
         self.patterns = patterns
         self.band_target = band_target
+        self.scans, self.free_masks = scans, free_masks
         self.last_target_ = None
 
     @staticmethod
@@ -360,7 +411,9 @@ class Acquisition(KspaceUndersampling):
 
     def process_tensor(self, data_array, water_array=None, backend=None, **kwargs):
         rng = self.rng.numpy_rng()
-        if self.trajectories:
+        if self.scans is not None:                        # the subject's own scan
+            self.traj_params['seed'] = int(self.scans.index_[0])
+        elif self.trajectories:
             self.traj_params['seed'] = int(rng.integers(self.trajectories))
         kwargs = dict(kwargs, acquisition_seed=self._acquisition_seed(kwargs))
         if np.isscalar(self.accelerations):
@@ -368,10 +421,13 @@ class Acquisition(KspaceUndersampling):
         else:
             lo, hi = (int(round(a)) for a in self.accelerations)
             acc = float(rng.integers(lo, hi + 1))
-        if self.patterns:
+        if self.scans is not None:
+            pattern = int(rng.integers(2 ** 31 - 1)) if self.free_masks else 0
+        elif self.patterns:
+            pattern = int(rng.integers(self.patterns))
+        if self.scans is not None or self.patterns:
             self.us_params['seed'] = int(np.random.SeedSequence(
-                [self.traj_params['seed'], int(acc), int(rng.integers(self.patterns))]
-            ).generate_state(1)[0])
+                [self.traj_params['seed'], int(acc), pattern]).generate_state(1)[0])
         sigma_k = self.noise_sigma_k
         self.acceleration_factor, self.noise_sigma_k = 1.0, 0.0
         try:
@@ -494,18 +550,21 @@ class ChallengeBaseline(BaseModule):
     confined to [-1, 1] and smoothed over 0.35-0.40 of its length. Its real
     spectrum is completed by its Hilbert transform into a causal FID, as the
     release's (all its energy in the first 20 points), without B0. Its peak
-    over the voxel's spectral peak is drawn from BASELINE_FRAC.
+    over the voxel's spectral peak is drawn from BASELINE_FRAC. *scans* (a
+    FieldMap, --fixed-scans) draws the pull's subject's own, the same in every pull.
     """
 
     SUPPORTED_BACKENDS = (Backend.PYTORCH,)
     DOMAIN = Domain(spectral='time')
     MASKS = 'pass'
 
-    def __init__(self, seed=None):
+    def __init__(self, seed=None, scans: FieldMap = None):
         super().__init__()
+        self.scans = scans
 
     def process_tensor(self, data_array, water_array=None, backend=None, **kwargs):
         n, dev = data_array.shape[-1], data_array.device
+        rng = self.rng if self.scans is None else scan_rng(self.scans, 1)
         ppm = torch.fft.fftshift(torch.fft.fftfreq(n, 1.0 / kwargs['sw_hz'], device=dev)) \
             / kwargs['sf_mhz'] + 4.7
         band = torch.nonzero((ppm >= 1.0) & (ppm <= 6.0)).flatten()
@@ -513,12 +572,12 @@ class ChallengeBaseline(BaseModule):
         head = peak > 0
         v, m = int(head.sum()), len(band)
         sd = 0.05 * (50.0 / (m / 5.0)) ** 0.5            # a ppm of walk spreads as at 50 points
-        walk = torch.cumsum(self.rng.normal((v, m), like=peak) * sd, dim=-1)
+        walk = torch.cumsum(rng.normal((v, m), like=peak) * sd, dim=-1)
         walk = (walk - walk[:, -1:] * torch.arange(1, m + 1, device=dev) / m).clamp(-1.0, 1.0)
-        width = int(round(float(self.rng.uniform((), low=0.35, high=0.40)) * m)) | 1
+        width = int(round(float(rng.uniform((), low=0.35, high=0.40)) * m)) | 1
         walk = nn.functional.avg_pool1d(walk[:, None], width, stride=1, padding=width // 2)[:, 0]
         walk = walk / walk.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12)
-        frac = self.rng.uniform((v, 1), like=peak, low=BASELINE_FRAC[0], high=BASELINE_FRAC[1])
+        frac = rng.uniform((v, 1), like=peak, low=BASELINE_FRAC[0], high=BASELINE_FRAC[1])
         spectrum = torch.zeros(v, n, device=dev)
         spectrum[:, band] = walk * frac * peak[head][:, None]
         fid = torch.fft.ifft(torch.fft.ifftshift(spectrum, dim=-1), dim=-1)
@@ -603,6 +662,44 @@ class TimepointSampler(BaseModule):
 
 
 #**************************************************************************************************#
+#                                         Class ScanNoise                                          #
+#**************************************************************************************************#
+#                                                                                                  #
+# The acquisition's noise of the pull's subject, one realisation per timepoint.                    #
+#                                                                                                  #
+#**************************************************************************************************#
+class ScanNoise(BaseModule):
+    """
+    The acquisition's noise of the pull's subject, one realisation per timepoint.
+
+    --fixed-scans: the noise --target noisy puts into the coil images, input and
+    target alike, drawn per kept timepoint (*sampler*) from the subject's and the
+    timepoint's seed, so every pull of the scan carries the same noise and a FID
+    rebuilt from pulls has independent noise along it, as an acquired one.
+    """
+
+    SUPPORTED_BACKENDS = (Backend.PYTORCH,)
+    DOMAIN = Domain(spectral='time')
+    MASKS = 'pass'
+
+    def __init__(self, scans: FieldMap, sampler: TimepointSampler,
+                 sigma: float = ACQUISITION_SIGMA):
+        super().__init__()
+        self.scans, self.sampler, self.sigma = scans, sampler, sigma
+
+    def process_tensor(self, data_array, water_array=None, backend=None, **kwargs):
+        shape = data_array.shape[:-1]                  # (B, X, Y, Z, C): the FID axis is last here
+
+        def draw(t):
+            rng = scan_rng(self.scans, 3, int(t))
+            real, imag = (rng.normal(shape, like=data_array) for _ in range(2))
+            return torch.complex(real, imag)
+
+        noise = torch.stack([draw(t) for t in self.sampler.last_timepoints_], dim=-1)
+        return data_array + self.sigma * noise.to(data_array.dtype), water_array
+
+
+#**************************************************************************************************#
 #                                     Class SpatialTransforms                                      #
 #**************************************************************************************************#
 #                                                                                                  #
@@ -626,13 +723,14 @@ class SpatialTransforms(SpatialAugmentations):
                  translation_frac: float = 0.05, translation_mm: float = None,
                  max_z_angle_deg: float = 15.0, max_random_angle_deg: float = 0.0,
                  zoom_min: float = 0.9, zoom_max: float = 1.1, shear_max: float = 0.05,
-                 field: FieldMap = None):
+                 interpolation: str = 'linear', field: FieldMap = None):
         super().__init__(dim=3, prob=prob,
                          translation_frac=1.0 if translation_mm else translation_frac,
                          max_z_angle_deg=max_z_angle_deg,
                          max_random_angle_deg=max_random_angle_deg,
                          zoom_min=zoom_min, zoom_max=zoom_max, shear_max=shear_max,
-                         pixdim=MRSIChallengeDataModule.VOXEL_MM, allow_rot90=False)
+                         pixdim=MRSIChallengeDataModule.VOXEL_MM, allow_rot90=False,
+                         interpolation=interpolation)
         unknown = set(kinds) - set(SPATIAL_KINDS) - {'rotation3d'}
         if unknown:
             raise ValueError(f"Unknown spatial transforms {sorted(unknown)}.")
@@ -646,9 +744,14 @@ class SpatialTransforms(SpatialAugmentations):
         return out
 
     def warp_field(self):
-        """The B0 map through the warp just drawn."""
+        """
+        The B0 map through the warp just drawn, read linearly whatever the scan's
+        interpolation: the map fills the field of view, where a Fourier series rings.
+        """
+        interpolation, self.interpolation = self.interpolation, 'linear'
         self.field.last_ = self.apply(self.field.last_[..., None],
                                       aug_spec_list=self.aug_specs_)[0][..., 0]
+        self.interpolation = interpolation
 
     def sample_augmentations(self, batch_size, pipeline='data', rng=None):
         specs = super().sample_augmentations(batch_size, pipeline=pipeline, rng=rng)
@@ -682,40 +785,65 @@ class SpatialTransforms(SpatialAugmentations):
 
 
 #**************************************************************************************************#
+#                                       Class ScanTransforms                                       #
+#**************************************************************************************************#
+#                                                                                                  #
+# SpatialTransforms on the acquired scan: coil images combined, warped, back through the coils.    #
+#                                                                                                  #
+#**************************************************************************************************#
+class ScanTransforms(SpatialTransforms):
+    """
+    SpatialTransforms on the acquired scan: coil images combined, warped, back through the coils.
+
+    What augmentation can do to acquired data, whose noise moves with the head
+    (MRAugment, Fabian et al. 2021): with --fixed-scans Augmentrum's transforms
+    act here, on the fully sampled noisy scan before the acquisition undersamples
+    it, instead of on the noise-free object. The coil-combined image is warped
+    and goes back through the *coils*' unwarped maps.
+    """
+
+    def __init__(self, coils: CoilSampler, **kwargs):
+        super().__init__(**kwargs)
+        self.coils = coils
+
+    def warp(self, v, specs):
+        """*v* "(B, X, Y, Z, T, C)" coil-combined, warped by *specs*, back through the coils."""
+        sense = self.coils.source.last_maps(v.device)[:, :, :, None, :]
+        img = torch.sum(torch.conj(sense) * v, dim=-1)
+        return self.apply(img, aug_spec_list=specs)[0][..., None] * sense
+
+    def process_tensor(self, data_array, water_array=None, backend=None, **kwargs):
+        self.aug_specs_ = self.sample_augmentations(data_array.shape[0])
+        self.warp_field()
+        return self.warp(data_array, self.aug_specs_), water_array
+
+
+#**************************************************************************************************#
 #                                  Class ImageSpaceTransforms                                      #
 #**************************************************************************************************#
 #                                                                                                  #
-# SpatialTransforms on the reconstructed input and the acquisition's target alike, one draw.       #
+# ScanTransforms on the reconstructed input and the acquisition's target alike, one draw.          #
 #                                                                                                  #
 #**************************************************************************************************#
-class ImageSpaceTransforms(SpatialTransforms):
+class ImageSpaceTransforms(ScanTransforms):
     """
-    SpatialTransforms on the reconstructed input and the acquisition's target alike, one draw.
+    ScanTransforms on the reconstructed input and the acquisition's target alike, one draw.
 
     Deep-ER augments in image space, after the reconstruction (Weiser et al.
     2025, 2.4): the aliasing turns with the head, where a warp of the object
-    before the acquisition leaves it in place. As in Deep-ER, the coil-combined
-    image is warped and goes back through the *coils*' unwarped maps. The
-    brain mask, read off the target, follows the warp.
+    before the acquisition leaves it in place. The brain mask, read off the
+    target, follows the warp.
     """
 
     def __init__(self, acquisition: 'Acquisition', coils: CoilSampler, **kwargs):
-        super().__init__(**kwargs)
+        super().__init__(coils, **kwargs)
         self.acquisition = acquisition
-        self.coils = coils
 
     def process_tensor(self, data_array, water_array=None, backend=None, **kwargs):
-        sense = self.coils.source.last_maps(data_array.device)[:, :, :, None, :]
-        specs = self.sample_augmentations(data_array.shape[0])
-
-        def warp(v):                                  # (B, X, Y, Z, T, C)
-            img = torch.sum(torch.conj(sense) * v, dim=-1)
-            return self.apply(img, aug_spec_list=specs)[0][..., None] * sense
-
-        self.acquisition.last_target_ = warp(self.acquisition.last_target_)
-        self.aug_specs_ = specs
+        self.aug_specs_ = self.sample_augmentations(data_array.shape[0])
+        self.acquisition.last_target_ = self.warp(self.acquisition.last_target_, self.aug_specs_)
         self.warp_field()
-        return warp(data_array), water_array
+        return self.warp(data_array, self.aug_specs_), water_array
 
 
 #**************************************************************************************************#
@@ -755,6 +883,25 @@ class CachedBirdcage(Birdcage):
         if key not in self._on_device:
             self._on_device[key] = torch.as_tensor(self._unturned[self.last_key_], device=device)
         return self._on_device[key] * complex(self.last_turn_)
+
+
+#**************************************************************************************************#
+#                                         Class ScanCoils                                          #
+#**************************************************************************************************#
+#                                                                                                  #
+# The receive array of the pull's subject: the birdcage's turn drawn once per subject.             #
+#                                                                                                  #
+#**************************************************************************************************#
+class ScanCoils(CoilSampler):
+    """The receive array of the pull's subject: the birdcage's turn drawn once per subject
+    (--fixed-scans)."""
+
+    def __init__(self, scans: FieldMap, **kwargs):
+        super().__init__(**kwargs)
+        self.scans = scans
+
+    def maps_for(self, matrix):
+        return self.source.maps(matrix, self.n_coils, scan_rng(self.scans, 2).numpy_rng())
 
 
 #*************************#
@@ -1432,7 +1579,8 @@ def preview(args):
 #**************#
 def run_name(args) -> str:
     return (f"{args.arm}_{args.spatial}{'_paul' if args.paul else ''}{'_swap' if args.swap else ''}"
-            f"{'_noise' if args.noise else ''}"
+            f"{'_noise' if args.noise else ''}{'_fixed' if args.fixed_scans else ''}"
+            f"{'_sinc' if args.interpolation == 'sinc' else ''}"
             f"_{args.trajectory}_n{args.train}_s{args.seed}")
 
 
@@ -2602,6 +2750,9 @@ def main():
     parser.add_argument('--swap', action='store_true',
                         help="Each spatial augmentation in the other's place: --paul before the "
                              "coils, --spatial after the reconstruction.")
+    parser.add_argument('--interpolation', choices=('linear', 'sinc'), default='linear',
+                        help="How the spatial transforms read between the voxels: linear blends "
+                             "the neighbours and their noise away; sinc keeps the noise level.")
     parser.add_argument('--noise', action='store_true',
                         help="Extra noise, level drawn per pull (INPUT_NOISE), in the input and "
                              "the target alike: in the coil images, before the acquisition.")
@@ -2625,6 +2776,16 @@ def main():
     parser.add_argument('--trajectories', type=int, default=19,
                         help="Training acquisitions come from a bank of this many trajectories, "
                              "like scans of as many subjects; 0 places the circles anew every pull.")
+    parser.add_argument('--fixed-scans', action='store_true',
+                        help="One acquired scan per training subject (SCAN_SEED): its coils, "
+                             "noise, baseline, trajectory and mask the same in every pull, the "
+                             "spatial transforms on the noisy scan; needs --target noisy.")
+    parser.add_argument('--free', nargs='+', choices=FREE, default=(),
+                        help="With --fixed-scans: these parts of the scan still drawn anew "
+                             "every pull.")
+    parser.add_argument('--free-masks', action='store_true',
+                        help="With --fixed-scans: the dropped shots still drawn anew every pull "
+                             "(retrospective undersampling of the scan).")
     parser.add_argument('--acc-low', type=int, default=1,
                         help="Accelerations are integers drawn uniformly in [low, high].")
     parser.add_argument('--acc-high', type=int, default=6)
