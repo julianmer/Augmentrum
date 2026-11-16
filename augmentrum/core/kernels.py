@@ -2262,7 +2262,7 @@ def padded_grid(image, deapod, grid_size):
     out = torch.empty(image.shape[:1] + tuple(grid_size), dtype=image.dtype, device=image.device)
     pad_kernel[(triton.cdiv(math.prod(grid), GRID_CELLS), image.shape[0])](
         torch.view_as_real(view), deapod, torch.view_as_real(out), *view.stride(), *im, *grid,
-        *((g - n) // 2 for n, g in zip(im, grid)), BLOCK=GRID_CELLS, enable_fp_fusion=False)
+        *(g // 2 - n // 2 for n, g in zip(im, grid)), BLOCK=GRID_CELLS, enable_fp_fusion=False)
     return out
 
 
@@ -2340,7 +2340,7 @@ def cropped_image(grid, deapod, im_size):
     out = torch.empty(grid.shape[:1] + tuple(im_size), dtype=grid.dtype, device=grid.device)
     crop_kernel[(triton.cdiv(math.prod(im), GRID_CELLS), grid.shape[0])](
         torch.view_as_real(grid.contiguous()), deapod, torch.view_as_real(out), *full, *im,
-        *((g - n) // 2 for n, g in zip(im, full)), _ortho(grid.shape[1:]), BLOCK=GRID_CELLS,
+        *(g // 2 - n // 2 for n, g in zip(im, full)), _ortho(grid.shape[1:]), BLOCK=GRID_CELLS,
         enable_fp_fusion=False)
     return out
 

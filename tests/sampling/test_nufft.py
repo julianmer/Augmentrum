@@ -122,6 +122,35 @@ class TestAgainstTorchKbNufft:
 
 
 #**************************************************************************************************#
+#                                      Class TestDirectSum                                         #
+#**************************************************************************************************#
+#                                                                                                  #
+# The forward against the sum it approximates, voxels counted from n // 2 on every axis.           #
+#                                                                                                  #
+#**************************************************************************************************#
+class TestDirectSum:
+    """The forward against the sum it approximates, voxels counted from n // 2 on every axis."""
+
+    #: An odd axis sits half a cell off the middle of its grid, which an even one hides.
+    @pytest.mark.parametrize('im_size', [(8, 6), (9, 7), (9, 8), (15, 13, 9)])
+    def test_forward_matches(self, im_size):
+        rng = np.random.default_rng(0)
+        image = (rng.standard_normal((2,) + im_size)
+                 + 1j * rng.standard_normal((2,) + im_size)).astype(np.complex64)
+        coords = rng.uniform(-0.5, 0.5, (40, len(im_size)))
+        nufft = GriddingNUFFT(im_size, width=6.0)
+
+        voxels = np.stack(np.meshgrid(*[np.arange(n) - n // 2 for n in im_size], indexing='ij'),
+                          axis=-1)
+        phase = np.exp(-2j * np.pi * np.tensordot(voxels, coords, axes=([-1], [-1])))
+        direct = (image.reshape(2, -1) @ phase.reshape(-1, len(coords))
+                  / np.sqrt(np.prod(nufft.grid_size)))
+
+        samples = np.asarray(nufft.forward(image, coords))
+        assert np.abs(samples - direct).max() < 1e-4 * np.abs(direct).max()
+
+
+#**************************************************************************************************#
 #                                    Class TestBackendAgnostic                                     #
 #**************************************************************************************************#
 #                                                                                                  #
@@ -274,7 +303,8 @@ class TestForwardPair:
 class TestDeviceKernels:
     """The Triton path on CUDA against the torch path it stands in for."""
 
-    @pytest.mark.parametrize('im_size, n_samples', [((24, 20, 16), 3001), ((32, 24), 1200)])
+    @pytest.mark.parametrize('im_size, n_samples', [((24, 20, 16), 3001), ((32, 24), 1200),
+                                                    ((15, 13, 9), 900)])
     def test_matches_the_torch_path_and_repeats(self, im_size, n_samples):
         coords = np.random.default_rng(1).uniform(-0.5, 0.5, (n_samples, len(im_size)))
         generator = torch.Generator('cuda').manual_seed(0)

@@ -183,7 +183,7 @@ class GriddingNUFFT:
         if getattr(self, '_boards', None) is None:
             board = (1 - 2 * (np.indices(self.grid_size).sum(axis=0) % 2)).astype(np.float64)
             sign = self._sign
-            starts = [(g - n) // 2 for n, g in zip(self.im_size, self.grid_size)]
+            starts = [g // 2 - n // 2 for n, g in zip(self.im_size, self.grid_size)]
             inner = board[tuple(slice(a, a + n) for a, n in zip(starts, self.im_size))]
             # (image-side board, grid-side board), each with its sign placed once
             self._boards = (inner[None], sign * board[None])
@@ -278,7 +278,7 @@ class GriddingNUFFT:
         for d, (n, g) in enumerate(zip(self.im_size, grid_n)):
             if g == n:
                 continue
-            before = (g - n) // 2
+            before = g // 2 - n // 2
             width = [(0, 0)] * (self.ndim + 1)
             width[d + 1] = (before, g - n - before)
             out = ops.pad(out, width)
@@ -288,7 +288,7 @@ class GriddingNUFFT:
         """Center-crop the oversampled grid back to the image matrix."""
         out = grid
         for d, (n, g) in enumerate(zip(self.im_size, self.grid_size)):
-            start = (g - n) // 2
+            start = g // 2 - n // 2
             index = np.arange(start, start + n)
             out = ops.take(out, index, axis=d + 1)
         return out
