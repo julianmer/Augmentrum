@@ -1289,6 +1289,94 @@ class TestRoutePipeline:
 
 
 #**************************************************************************************************#
+#                                   Class TestSincInterpolation                                    #
+#**************************************************************************************************#
+#                                                                                                  #
+# interpolation='sinc' is the same warp as 'linear' and keeps the noise level.                     #
+#                                                                                                  #
+#**************************************************************************************************#
+class TestSincInterpolation:
+    """interpolation='sinc' is the same warp as 'linear' and keeps the noise level."""
+
+    #: Odd axes and unequal ones: the Fourier series centers differently on each.
+    SHAPES = [(16, 12, 8), (15, 13, 9)]
+
+    @staticmethod
+    def _theta(shift=(0.0, 0.0, 0.0), turn=0.0, zoom=(1.0, 1.0, 1.0)):
+        c, s = np.cos(np.deg2rad(turn)), np.sin(np.deg2rad(turn))
+        theta = np.zeros((1, 3, 4), np.float32)
+        theta[0, :, :3] = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ np.diag(zoom)
+        theta[0, :, 3] = shift
+        return theta
+
+    @staticmethod
+    def _noise(shape, channels=2):
+        rng = np.random.default_rng(0)
+        size = (1,) + shape + (channels,)
+        return (rng.standard_normal(size) + 1j * rng.standard_normal(size)).astype(np.complex64)
+
+    @pytest.mark.parametrize("shape", SHAPES)
+    def test_identity_returns_the_input(self, shape):
+        x = self._noise(shape)
+        out = SpatialAugmentations(dim=3, interpolation='sinc')._apply_affine_batch(x, self._theta())
+        assert np.linalg.norm(out - x) < 1e-4 * np.linalg.norm(x)
+
+    @pytest.mark.parametrize("shape", SHAPES)
+    def test_a_whole_voxel_shift_moves_the_voxels(self, shape):
+        """One voxel along x is 2 / n in normalized coordinates, and reads the neighbor exactly."""
+        x = self._noise(shape)
+        aug = SpatialAugmentations(dim=3, interpolation='sinc')
+        out = aug._apply_affine_batch(x, self._theta(shift=(2.0 / shape[0], 0.0, 0.0)))
+        assert np.linalg.norm(out[:, :-1] - x[:, 1:]) < 1e-4 * np.linalg.norm(x)
+        assert np.all(out[:, -1] == 0)
+
+    @pytest.mark.parametrize("shape", SHAPES)
+    def test_matches_linear_on_a_smooth_object(self, shape):
+        """An anisotropic affine, the case that tells a correct matrix from a wrong one."""
+        grid = np.meshgrid(*[np.linspace(-1, 1, n) for n in shape], indexing='ij')
+        blob = np.exp(-((grid[0] - 0.2) ** 2 / 0.1 + (grid[1] + 0.1) ** 2 / 0.2 + grid[2] ** 2 / 0.3))
+        x = (blob[None, ..., None] * (1.0 + 0.5j)).astype(np.complex64)
+        theta = self._theta(shift=(0.1, -0.05, 0.08), turn=20.0, zoom=(1.2, 0.85, 1.1))
+        linear = SpatialAugmentations(dim=3)._apply_affine_batch(x, theta)
+        sinc = SpatialAugmentations(dim=3, interpolation='sinc')._apply_affine_batch(x, theta)
+        agreement = abs(np.vdot(linear, sinc)) / (np.linalg.norm(linear) * np.linalg.norm(sinc))
+        assert agreement > 0.995
+
+    def test_keeps_the_noise_level_that_linear_loses(self):
+        x = self._noise((32, 32, 16))
+        theta = self._theta(shift=(0.011, 0.017, 0.023), turn=15.0, zoom=(1.05, 1.05, 1.05))
+        middle = (slice(None), slice(8, 24), slice(8, 24), slice(4, 12))
+        power = lambda v: float(np.mean(np.abs(v[middle]) ** 2))
+        linear = SpatialAugmentations(dim=3)._apply_affine_batch(x, theta)
+        sinc = SpatialAugmentations(dim=3, interpolation='sinc')._apply_affine_batch(x, theta)
+        assert power(linear) < 0.5 * power(x)
+        assert abs(power(sinc) / power(x) - 1.0) < 0.05
+
+    def test_real_data_stays_real_and_torch_stays_torch(self):
+        x = torch.from_numpy(self._noise((16, 12, 8)).real.copy())
+        aug = SpatialAugmentations(dim=3, interpolation='sinc')
+        out = aug._apply_affine_batch(x, self._theta(turn=10.0))
+        assert isinstance(out, torch.Tensor) and out.dtype == x.dtype and out.shape == x.shape
+
+    def test_chunking_does_not_change_the_result(self):
+        x = self._noise((16, 12, 8), channels=5)
+        theta = self._theta(turn=10.0, zoom=(1.1, 0.9, 1.0))
+        whole = SpatialAugmentations(dim=3, interpolation='sinc', chunk_channels=None)
+        parts = SpatialAugmentations(dim=3, interpolation='sinc', chunk_channels=2)
+        assert np.allclose(whole._apply_affine_batch(x, theta), parts._apply_affine_batch(x, theta),
+                           atol=1e-5)
+
+    def test_rejects_what_it_cannot_do(self):
+        with pytest.raises(ValueError, match="interpolation"):
+            SpatialAugmentations(interpolation='cubic')
+        with pytest.raises(ValueError, match="padding_mode"):
+            SpatialAugmentations(interpolation='sinc', padding_mode='border')
+        with pytest.raises(ValueError, match="k-space"):
+            SpatialAugmentations(dim=3, interpolation='sinc')._apply_affine_batch(
+                self._noise((16, 12, 8)), self._theta(turn=10.0), domain='kspace')
+
+
+#**************************************************************************************************#
 #                                 Class TestAugmentrumRegistration                                 #
 #**************************************************************************************************#
 #                                                                                                  #

@@ -98,6 +98,7 @@ class SpatialAugmentations(BaseModule):
                  # geometry / resampling
                  pixdim: Optional[Tuple[float, ...]] = None,
                  padding_mode: str = 'zeros',
+                 interpolation: str = 'linear',
                  chunk_channels: Optional[int] = 64,
                  allow_rot90: bool = True,
                  # additional bulk-override dicts (still supported for convenience)
@@ -129,6 +130,11 @@ class SpatialAugmentations(BaseModule):
         padding_mode: how "grid_sample" fills coordinates that fall outside the
                 volume. 'zeros' (default) is correct for a finite object; 'border'
                 extrudes the edge voxels, which fabricates anatomy beyond a slab.
+        interpolation: how the image is read between its voxels. 'linear' (default)
+                blends the neighboring voxels, which also averages their noise: a
+                warped noisy scan comes out smoother than it went in. 'sinc' evaluates
+                the volume's Fourier series at the new positions, which keeps the noise
+                level of every voxel; it needs padding_mode 'zeros' and the image domain.
         chunk_channels: resample this many channels at a time to bound peak memory.
                 None processes all at once. Only affects memory, not the result.
         allow_rot90: permit 90° in-plane rotations. Set False when the in-plane
@@ -163,6 +169,11 @@ class SpatialAugmentations(BaseModule):
                 raise ValueError(f"pixdim must have at least {dim} entries, got {pixdim}")
         self.pixdim = pixdim
         self.padding_mode = padding_mode
+        if interpolation not in ('linear', 'sinc'):
+            raise ValueError(f"interpolation must be 'linear' or 'sinc', got {interpolation!r}.")
+        if interpolation == 'sinc' and padding_mode != 'zeros':
+            raise ValueError("interpolation 'sinc' needs padding_mode 'zeros'.")
+        self.interpolation = interpolation
         self.chunk_channels = chunk_channels
         self.allow_rot90 = bool(allow_rot90)
         self._warned_rot90 = False
@@ -506,6 +517,11 @@ class SpatialAugmentations(BaseModule):
             augmentation to the samples instead.
         returns the transformed tensor in the same layout.
         """
+        if self.interpolation == 'sinc':
+            if domain == 'kspace':
+                raise ValueError("interpolation 'sinc' resamples images, not k-space.")
+            return self._sinc_resample(x, theta)
+
         amplitude = None
         if domain == 'kspace':
             spatial = tuple(int(n) for n in ops.shape(x)[1:1 + theta.shape[1]])
@@ -547,6 +563,70 @@ class SpatialAugmentations(BaseModule):
             scale = amplitude.reshape((-1,) + (1,) * (len(ops.shape(out)) - 1))
             out = out * ops.cast_like(ops.match_backend(scale, out), out)
         return out
+
+    #************************#
+    #   sinc interpolation   #
+    #************************#
+    def _sinc_resample(self, x, theta):
+        """
+        Resample by evaluating each volume's Fourier series at the source positions.
+
+        A sampled volume is the Fourier series its transform defines, and that
+        series can be read anywhere, not only on the voxels: a non-uniform FFT
+        whose "trajectory" is the affine's source positions. Every output voxel
+        is then a unit-norm combination of the input voxels, so white noise
+        keeps its level under any affine, where the linear blend of neighbors
+        removes most of it. Positions outside the volume are zero.
+
+        Args:
+            x: NIfTI layout, as :meth:"_apply_affine_batch" takes it.
+            theta: "(N, 2, 3)" or "(N, 3, 4)" image-space affines.
+
+        Returns:
+            The transformed tensor in the same layout.
+        """
+        # imported here: augmentrum.sampling imports this module
+        from augmentrum.sampling.kspace_reconstructor import GriddingNUFFT
+
+        ndim = theta.shape[1]
+        spatial = tuple(int(n) for n in ops.shape(x)[1:1 + ndim])
+        size = np.asarray(spatial, dtype=np.float64)
+        nufft = GriddingNUFFT(spatial, width=6.0)
+        axes = tuple(range(1, ndim + 1))
+
+        # output voxel centers in affine_grid's normalized coordinates, "(P, ndim + 1)"
+        centers = np.meshgrid(*[(2.0 * np.arange(n) + 1.0) / n - 1.0 for n in spatial],
+                              indexing='ij')
+        centers = np.stack([*centers, np.ones(spatial)], axis=-1).reshape(-1, ndim + 1)
+        scale = math.sqrt(math.prod(nufft.grid_size)) / math.prod(spatial)
+
+        complex_input = ops.is_complex(x)
+        if not complex_input:
+            x = ops.complex_from(x, 0.0 * x)
+        n_chan = int(ops.shape(x)[-1])
+        chunk = max(1, min(int(self.chunk_channels or n_chan), n_chan))
+
+        outs = []
+        for i in range(theta.shape[0]):
+            source = centers @ theta[i].astype(np.float64).T        # normalized, "(P, ndim)"
+            voxel = ((source + 1.0) * size - 1.0) / 2.0
+            coords = (0.5 - voxel / size) % 1.0 - 0.5
+            inside = np.all(np.abs(source) <= 1.0, axis=-1)
+            weight = scale * inside
+
+            volume = ops.transpose(x[i], (ndim,) + tuple(range(ndim)))        # (C, X, Y[, Z])
+            blocks = []
+            for c0 in range(0, n_chan, chunk):
+                series = ops.fftshift(ops.fftn(volume[c0:c0 + chunk], axes, norm="backward"),
+                                       axis=axes)
+                samples = nufft.forward(series, coords)
+                blocks.append(samples * ops.cast_like(ops.match_backend(weight[None], samples),
+                                                      samples))
+            out = ops.reshape(ops.concatenate(blocks, axis=0), (n_chan,) + spatial)
+            outs.append(ops.transpose(out, tuple(range(1, ndim + 1)) + (0,)))
+
+        out = ops.stack(outs, axis=0)
+        return out if complex_input else ops.real(out)
 
     #**********************#
     #   the k-space form   #
