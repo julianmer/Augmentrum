@@ -2650,11 +2650,16 @@ class ShotUndersampler:
         shots passing through the k-space center are always acquired; the
         remainder is dropped at random until the acceleration factor is met.
 
-        The crossing predicate is measured off the coordinates themselves — a
-        shot crosses when its closest sample lies within a sample step of the
+        The crossing shots are the trajectory's own ("crossing", its meta's
+        "center_crossing" flags: the circles it placed through the center).
+        Without them the predicate is measured off the coordinates — a shot
+        crosses when its closest sample lies within a sample step of the
         center, which is as close as a discretized circle through the origin
-        gets. Only the first two coordinate columns enter the norm, so on a
-        kz stack the predicate is per-partition, matching the acquisition.
+        gets, and which other circles reach by chance: on ECCENTRIC's stack
+        the measured set is nearly three times the placed one and leaves the
+        random remainder, the outer k-space with it, too small a budget. Only
+        the first two coordinate columns enter the norm, so on a kz stack the
+        predicate is per-partition, matching the acquisition.
 
         When the crossing shots alone exceed the shot budget they are all kept
         anyway — the acquisition never drops them — and the achieved
@@ -2662,6 +2667,9 @@ class ShotUndersampler:
 
         params
         ------
+        crossing : bool array, shape (n_shots,)
+            The shots the trajectory placed through the center. Default:
+            measured off the coordinates with center_tol.
         center_tol : float
             Absolute distance (cycles/m) under which a shot counts as
             crossing. Default: 0.75 x that shot's median sample step.
@@ -2672,13 +2680,16 @@ class ShotUndersampler:
         rng = np.random.default_rng(params.get("seed"))
         tol = params.get("center_tol")
 
-        pts = np.stack([ops.to_numpy(shot) for shot in coords_per_shot])
-        kx, ky = pts[:, :, 0], pts[:, :, 1]
-        dx, dy = np.diff(kx, axis=1), np.diff(ky, axis=1)
-        min_norm = np.sqrt(kx * kx + ky * ky).min(axis=1).astype(np.float64)
-        step = np.median(np.sqrt(dx * dx + dy * dy), axis=1).astype(np.float64)
-        limit = float(tol) if tol is not None else 0.75 * step
-        crossing = min_norm <= limit
+        if params.get("crossing") is not None:
+            crossing = np.asarray(params["crossing"], dtype=bool)
+        else:
+            pts = np.stack([ops.to_numpy(shot) for shot in coords_per_shot])
+            kx, ky = pts[:, :, 0], pts[:, :, 1]
+            dx, dy = np.diff(kx, axis=1), np.diff(ky, axis=1)
+            min_norm = np.sqrt(kx * kx + ky * ky).min(axis=1).astype(np.float64)
+            step = np.median(np.sqrt(dx * dx + dy * dy), axis=1).astype(np.float64)
+            limit = float(tol) if tol is not None else 0.75 * step
+            crossing = min_norm <= limit
 
         mask = crossing.copy()
         n_fill = n_keep - int(mask.sum())
@@ -3510,7 +3521,8 @@ class KspaceSampler:
         
         coords_per_shot, meta = TrajectoryRegistry.generate(trajectory, header, traj_params, like)
         shot_mask, per_sample_masks = ShotUndersampler.undersample_shots(
-            coords_per_shot, undersampling, acceleration_factor, us_params, like,
+            coords_per_shot, undersampling, acceleration_factor,
+            {"crossing": meta.get("center_crossing"), **us_params}, like,
             trajectory_name=trajectory,
         )
 

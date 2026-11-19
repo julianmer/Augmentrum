@@ -85,6 +85,26 @@ def test_center_crossing_scheme_keeps_crossing_shots():
     assert abs(achieved - 3.0) / 3.0 < 0.15
 
 
+def test_center_crossing_scheme_reaches_high_accelerations():
+    """With the trajectory's own crossing circles the stack reaches every acceleration its
+    placed circles allow; measured off the coordinates, circles that pass the centre by chance
+    are kept too and cap it."""
+    shots, meta = TrajectoryRegistry.create(
+        'stack_of_eccentric', n_shots=191, radius_frac=0.25, samples_per_shot=51,
+        center_frac=0.04, spherical=True, seed=3).generate(GEOM_3D)
+    placed = meta["center_crossing"]
+    for af in (4.0, 8.0, 16.0):
+        mask, _ = ShotUndersampler.undersample_shots(
+            shots, "center_crossing", af, {"seed": 0, "crossing": placed},
+            trajectory_name="stack_of_eccentric")
+        mask = np.asarray(mask).astype(bool)
+        assert mask[placed].all()
+        assert mask.sum() == int(np.ceil(len(shots) / af))
+    measured, _ = ShotUndersampler.undersample_shots(
+        shots, "center_crossing", 16.0, {"seed": 0}, trajectory_name="stack_of_eccentric")
+    assert np.asarray(measured).sum() > mask.sum()
+
+
 def test_center_crossing_seed_reproduces():
     shots, _ = build_2d()
     m1 = ShotUndersampler._us_center_crossing(len(shots), 3.0, {"seed": 5}, shots)
