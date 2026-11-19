@@ -201,7 +201,8 @@ class VarNet(nn.Module):
             key = hash(coords.tobytes())
             if key not in self.eigen:
                 with torch.no_grad():
-                    v = torch.randn_like(batch['b0'][:1])
+                    v = torch.randn(batch['b0'][:1].shape, dtype=batch['b0'].dtype,
+                                    generator=torch.Generator().manual_seed(0)).to(x.device)
                     for _ in range(POWER_ITERATIONS):
                         v = apply(v / v.norm())
                     self.eigen[key] = v.norm()
@@ -307,8 +308,10 @@ def deep_er_args(args) -> argparse.Namespace:
     sampling = args.spatial == 'sampling'
     return argparse.Namespace(**{**vars(args), **DEEP_ER_SETTINGS, 'crop_t': args.crop_t,
                                  'target': args.target,
-                                 # the noise-free target gets the noise in the input (INPUT_NOISE)
-                                 'noise': args.target == 'truth',
+                                 # the noise-free target gets the test chain's noise in the
+                                 # input's samples
+                                 'noise_sigma_k': (args.target == 'truth') * deep_er.K_PER_IMAGE_SIGMA
+                                 * deep_er.EVALUATION['input_noise'],
                                  'spatial': 'none' if paul or sampling
                                  else args.spatial.removesuffix('-image'),
                                  'paul': paul, 'swap': args.spatial in ('all-image', 'paul-object'),

@@ -146,9 +146,6 @@ PAUL = dict(
 SHIFT = dict(kinds=('translation',), prob=1.0, translation_frac=1 / 64)
 #: The challenge's matrix, for the translation in millimetres.
 MATRIX = (64, 64, 32)
-#: The brain, where the noise-free signal's amplitude over a pull exceeds this fraction of its
-#: 99th percentile (the simulation leaves crumbs below 1e-2 of it over half the volume).
-BRAIN_LEVEL = 0.05
 
 #: Per-batch sampling ranges — keys match module constructor arguments;
 #: parameters not listed keep their constructor values.
@@ -173,6 +170,7 @@ FREE = ('noise', 'baseline', 'coils')
 #: evenly spaced timepoints, independent of the run's own seed and condition.
 EVALUATION = dict(
     seed=0,
+    trajectory=100,                 # none of the training bank's, nor a fixed scan's own
     val_acc=4.0, val_timepoints=8,
     test_acc=(2.0, 4.0, 6.0), test_timepoints=32,
     input_noise=1.0e-3,             # the challenge's own noise in every input (ACQUISITION_SIGMA)
@@ -246,7 +244,7 @@ def build_pipeline(args, device, keep_all: bool = False) -> AugmentationPipeline
     coils = ScanCoils(scans, **coil_kwargs) if kept['coils'] is not None else \
         CoilSampler(seed=args.seed, **coil_kwargs)
     acquisition = acquisition_step(args, (args.acc_low, args.acc_high), scans=scans,
-                                   free_masks=args.free_masks)
+                                   free_masks=args.free_masks, field=field)
     spatial = [SpatialTransforms(field=field, **before)] if before else []
     scan_spatial = []
     if scans is not None and spatial:                 # on the acquired scan, not the object
@@ -303,11 +301,13 @@ def eval_pipeline(args, device, field: 'FieldMap', n_timepoints: int, acc: float
 
     A FID built in pulls of timepoints keeps one acquisition (trajectory,
     mask, coils) but gets new noise in every pull, seeded by its first
-    timepoint: with the root seed alone every pull drew the same noise,
-    which repeats along the FID and puts spurious lines into the spectra.
+    timepoint and its subjects: with the root seed alone every pull drew the
+    same noise, which repeats along the FID and puts spurious lines into the
+    spectra, and every subject the same noise as the others.
     """
-    noise_seed = None if np.isscalar(n_timepoints) else \
-        EVALUATION['seed'] + 1 + int(np.asarray(n_timepoints)[0])
+    noise_seed = None if np.isscalar(n_timepoints) else int(np.random.SeedSequence(
+        [EVALUATION['seed'], int(np.asarray(n_timepoints)[0]),
+         *' '.join(field.names).encode()]).generate_state(1)[0])
     steps = [
         field,
         ToDevice(device),
@@ -316,15 +316,16 @@ def eval_pipeline(args, device, field: 'FieldMap', n_timepoints: int, acc: float
         CoilSampler(mode='synthesize', n_coils=args.n_coils, source=CachedBirdcage()),
         Tap(name='truth'),                    # the noise-free signal, for the figures
         *acquisition_noise(args, seed=noise_seed),
-        acquisition_step(args, acc, traj_seed=EVALUATION['seed'],
-                         sigma_k=EVALUATION['input_noise'] * K_PER_IMAGE_SIGMA, seed=noise_seed),
+        acquisition_step(args, acc, traj_seed=EVALUATION['trajectory'],
+                         sigma_k=EVALUATION['input_noise'] * K_PER_IMAGE_SIGMA, seed=noise_seed,
+                         field=field),
     ]
     return AugmentationPipeline(steps)
 
 
 def acquisition_step(args, accelerations, traj_seed=None, sigma_k=None,
                      seed=None, scans: 'FieldMap' = None,
-                     free_masks: bool = False) -> 'Acquisition':
+                     free_masks: bool = False, field: 'FieldMap' = None) -> 'Acquisition':
     """
     The acquisition. Its trajectory and mask are placed anew on every call unless it
     gets a seed of its own: training leaves them free, the fixed sets pin them, and
@@ -347,7 +348,7 @@ def acquisition_step(args, accelerations, traj_seed=None, sigma_k=None,
         noise_sigma_k=0.0 if args.target == 'noisy' else
         args.noise_sigma_k if sigma_k is None else sigma_k,
         pixdim=MRSIChallengeDataModule.VOXEL_MM,
-        us_seed=traj_seed, seed=seed, scans=scans, free_masks=free_masks,
+        us_seed=traj_seed, seed=seed, scans=scans, free_masks=free_masks, field=field,
         **trajectory,
     )
 
@@ -386,14 +387,15 @@ class Acquisition(KspaceUndersampling):
 
     def __init__(self, accelerations, shared_sigma=(0.0, 0.0), trajectories: int = 0,
                  patterns: int = 0, band_target: bool = False, seed=None,
-                 scans: 'FieldMap' = None, free_masks: bool = False, **kwargs):
+                 scans: 'FieldMap' = None, free_masks: bool = False,
+                 field: 'FieldMap' = None, **kwargs):
         super().__init__(acceleration_factor=1.0, **kwargs)
         self.accelerations = accelerations
         self.shared_sigma = shared_sigma
         self.trajectories = trajectories
         self.patterns = patterns
         self.band_target = band_target
-        self.scans, self.free_masks = scans, free_masks
+        self.scans, self.free_masks, self.field = scans, free_masks, field
         self.last_target_ = None
 
     @staticmethod
@@ -437,9 +439,7 @@ class Acquisition(KspaceUndersampling):
                 data_array = clean + sigma * torch.complex(self.rng.normal(shape, like=clean),
                                                            self.rng.normal(shape, like=clean))
             if self.band_target:             # in the brain alone, as Deep-ER's loss is
-                amplitude = clean.abs().pow(2).flatten(4).sum(dim=-1).sqrt()
-                brain = amplitude > BRAIN_LEVEL * torch.quantile(
-                    amplitude.flatten(1), 0.99, dim=1).view(-1, 1, 1, 1)
+                brain = self.field.mask_.to(data_array.device) > 0.5
                 self.last_target_ = self.band_limited(data_array) * brain.view(
                     *brain.shape, *[1] * (data_array.dim() - 4))
             else:
@@ -479,13 +479,15 @@ class FieldMap(BaseModule):
         aux = [MRSIChallengeDataModule(data_dir).read_aux(name, signal) for name in names]
         self.names = tuple(names)
         self.maps = torch.as_tensor(np.stack([a['B0map'] for a in aux]), dtype=torch.float32)
+        self.masks = torch.as_tensor(np.stack([a['brainMask'] for a in aux]), dtype=torch.float32)
         self.t = torch.as_tensor(aux[0]['t'], dtype=torch.float64)
-        self.last_, self.index_ = None, None
+        self.last_, self.mask_, self.index_ = None, None, None
 
     def process_tensor(self, data_array, water_array=None, backend=None, pool_origin=None,
                        **kwargs):
         self.index_ = torch.as_tensor(pool_origin.indices).cpu()
         self.last_ = self.maps[self.index_].to(data_array.device)      # (B, X, Y, Z)
+        self.mask_ = self.masks[self.index_].to(data_array.device)
         return data_array, water_array
 
     def phasor(self, timepoints, device):
@@ -745,11 +747,13 @@ class SpatialTransforms(SpatialAugmentations):
 
     def warp_field(self):
         """
-        The B0 map through the warp just drawn, read linearly whatever the scan's
-        interpolation: the map fills the field of view, where a Fourier series rings.
+        The B0 map and the brain mask through the warp just drawn, read linearly whatever the
+        scan's interpolation: the map fills the field of view, where a Fourier series rings.
         """
         interpolation, self.interpolation = self.interpolation, 'linear'
         self.field.last_ = self.apply(self.field.last_[..., None],
+                                      aug_spec_list=self.aug_specs_)[0][..., 0]
+        self.field.mask_ = self.apply(self.field.mask_[..., None],
                                       aug_spec_list=self.aug_specs_)[0][..., 0]
         self.interpolation = interpolation
 
