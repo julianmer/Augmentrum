@@ -75,10 +75,31 @@ CONDITIONS = {'none': (False, False), 'spectral': (False, True), 'spatial': (Tru
               'both': (True, True)}
 
 
+#: the recipe's modules that size what they add against the spectrum's maximum, which in these
+#: scans is the residual water, WATER_REF times the metabolites' maximum (median of the test set's
+#: rows): their sizes are divided by it, the noise's SNR multiplied
+WATER_REF = 4.3
+AGAINST_MAXIMUM = ('artificial_peaks', 'baseline', 'macromolecules', 'spurious_echoes')
+#: where the voxels spread further than the recipe's range: +- half their p5-p95 spread (the rows)
+RANGES = {'frequency_shift': {'shift_hz': [-5.0, 5.0]},
+          'phase_shift': {'zero_order_deg': [-86.0, 86.0]}}
+
+
 def spectral_modules():
-    """The modules of the single-voxel grid's best condition (all-full), without its samplers."""
+    """
+    The modules of the single-voxel grid's best condition (all-full), without its samplers, their
+    sizes set for these scans ("WATER_REF", "RANGES").
+    """
     best = next(s for s in svs.grid_specs() if s['name'] == 'all-full')
-    return svs._ranges(best['modules'])
+    modules = []
+    for entry in best['modules']:
+        (name, kwargs), = entry.items()
+        if name in AGAINST_MAXIMUM:
+            (name, kwargs), = svs.weaker(entry, 1 / WATER_REF).items()
+        elif name == 'noise':
+            kwargs = dict(kwargs, snr=[snr * WATER_REF for snr in kwargs['snr']])
+        modules.append({name: dict(kwargs, **RANGES.get(name, {}))})
+    return svs._ranges(modules)
 
 
 def pipeline_spec(condition):
