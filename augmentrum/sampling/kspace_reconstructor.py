@@ -236,16 +236,15 @@ class GriddingNUFFT:
         if key in plans:
             plans[key]['hits'] += 1
             return plans[key]
-        from augmentrum.processing.torch_engine import upload
-        idx, weight = self.interpolator.axis_neighbors(coords)
+        import torch
+        idx, weight = self.interpolator.device_axis_neighbors(coords, like.device)
         if self.ndim == 2:
-            idx = idx + [np.zeros((len(coords), 1), np.int64)]
-            weight = weight + [np.ones((len(coords), 1))]
+            idx = idx + [torch.zeros((len(coords), 1), dtype=torch.int32, device=like.device)]
+            weight = weight + [torch.ones((len(coords), 1), dtype=torch.float64,
+                                          device=like.device)]
         if len(plans) >= self.PLAN_CACHE:
             del plans[min(plans, key=lambda k: plans[k]['hits'])]
-        plans[key] = {'bins': [upload(i.astype(np.int32), like.device) for i in idx],
-                      'weights': [upload(w.astype(np.float64), like.device) for w in weight],
-                      'hits': 0}
+        plans[key] = {'bins': idx, 'weights': weight, 'hits': 0}
         return plans[key]
 
     def _for_interpolator(self, coords: np.ndarray) -> np.ndarray:

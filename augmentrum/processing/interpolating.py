@@ -270,6 +270,29 @@ class KaiserBesselInterpolator(GriddingKernel):
             per_axis_idx.append(np.mod(idx, self.grid_size[d]).astype(np.int64))
         return per_axis_idx, per_axis_w
 
+    def device_axis_neighbors(self, coords: np.ndarray, device) -> Tuple[list, list]:
+        """
+        :meth:"axis_neighbors" computed on *device*: the bins as int32 tensors and the weights
+        as float64 ones. A trajectory seen once (a warp's positions) then costs no pass over
+        its samples on the host.
+        """
+        import torch
+        from augmentrum.processing.torch_engine import upload
+
+        half = int(math.ceil(self.width / 2.0))
+        coords = upload(coords, device)
+        taps = torch.arange(-half, half + 1, device=device, dtype=coords.dtype)
+
+        per_axis_idx, per_axis_w = [], []
+        for d in range(self.ndim):
+            center = (coords[:, d] + 0.5) * self.grid_size[d]      # bins
+            idx = torch.floor(center)[:, None] + taps[None, :]     # [K, T]
+            r = (2.0 * (center[:, None] - idx) / self.width).double()
+            w = torch.special.i0(self.beta * torch.sqrt((1.0 - r ** 2).clamp(min=0.0)))
+            per_axis_w.append(torch.where(r.abs() <= 1.0, w / self.width, 0.0))
+            per_axis_idx.append(torch.remainder(idx, self.grid_size[d]).to(torch.int32))
+        return per_axis_idx, per_axis_w
+
     def neighbors(self, coords: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """The bins within half a kernel width of each sample, and their weights."""
         per_axis_idx, per_axis_w = self.axis_neighbors(coords)
