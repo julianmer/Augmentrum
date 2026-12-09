@@ -108,7 +108,9 @@ DEFAULT_CONFIG = {
     'traj_shots':   256,               # starting shot count before coverage matching
     'nufft_osf':    2.0,               # NUFFT grid oversampling
     'interp_osf':   (1, 2, 3, 4, 6),   # k-space oversampling sweep for the interpolator
-    'panel_accelerations': (1.0, 2.0, 4.0, 6.0, 8.0),   # rows of the full-page panel
+    # Rows of the full-page panel. Powers of two, which divide every column's shot count: at
+    # R = 6 Cartesian kept 21 of its 128 lines at gaps of 6 and 7, and came out worse than at 8.
+    'panel_accelerations': (1.0, 2.0, 4.0, 8.0, 16.0),
 }
 
 
@@ -526,6 +528,7 @@ GOLDEN_INPLANE = set()
 # what the geometry does at fixed density, so uniform spacing is the fairer
 # and more readable variant.)
 TRAJ_PARAMS = {
+    'radial_2d':        {'samples_per_shot': 256},     # see PANEL_2D
     'spiral_2d':        {'ordering': 'linear'},
     'stack_of_spirals': {'ordering': 'linear'},
 }
@@ -1003,10 +1006,13 @@ def ablate_interpolator(vol, config, interpolator=None):
 # Ordered by how far each departs from a Cartesian raster: straight lines, then
 # closed rings, then lines through the center, then one continuous curve, then
 # overlapping petals. Reading left to right is reading up that progression.
+# A spoke is read at twice the matrix, the usual readout oversampling of a radial scan: at the
+# generator's default, one sample per bin, the object aliases onto itself along the spoke (17 %
+# error on the brain fully sampled, with a ring around it, against 1.5 % here).
 PANEL_2D = (
     ('cartesian_2d',        'Cartesian',        {}),
     ('concentric_rings_2d', 'Concentric rings', {'n_shots': 48}),
-    ('radial_2d',           'Radial',           {'n_shots': 192}),
+    ('radial_2d',           'Radial',           {'n_shots': 192, 'samples_per_shot': 256}),
     ('spiral_2d',           'Spiral',           {'n_shots': 96, 'ordering': 'linear'}),
     ('rosette_2d_petals',   'Rosette',          {'n_shots': 96}),
 )
@@ -1017,9 +1023,13 @@ PANEL_2D = (
 # differing is how kz is covered. (The rosette on a sphere, 3d_egg_rosette, is
 # left out: at 16 times its starting shots its coverage was still growing, so it
 # has no fully sampled row to thin from.)
+# The cones run from pole to pole. The generator's default stops them 27 degrees short of
+# the kz axis, which leaves the low in-plane frequencies without their high kz: the slices then
+# blur into one another (19 % error on the brain fully sampled, against 3 % here).
 PANEL_3D = (
     ('stack_of_rosettes',   'Stack of rosettes', {'n_shots': 24}),
-    ('cones_3d_rosette',    'Rosette on cones',  {'n_shots': 864}),
+    ('cones_3d_rosette',    'Rosette on cones',  {'n_shots': 864, 'polar_min': 0.0,
+                                                  'polar_max': np.pi}),
 )
 PANEL_TRAJECTORIES = PANEL_2D + PANEL_3D
 
@@ -1134,8 +1144,7 @@ def ablate_nufft_panel(vol, config):
                 # Fewer cones, drawn anew. Each cone is turned by the golden angle against the
                 # one before, so keeping every R-th cone of the full set turns neighbours by R
                 # golden angles and bunches the petals in azimuth: the error then jumped with R
-                # (7.6, 10.6, 8.5, 15.0 % at R = 2, 4, 6, 8) where it rises steadily here
-                # (7.1, 7.8, 8.5, 9.1 %).
+                # (7.6, 10.6, 8.5, 15.0 % at R = 2, 4, 6, 8) where it now rises steadily.
                 kept, kmeta = TrajectoryRegistry.generate(
                     name, header, dict(fully, n_shots=round(len(shots) / accel)))
                 mask = np.ones(len(kept), bool)
