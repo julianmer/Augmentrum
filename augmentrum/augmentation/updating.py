@@ -158,7 +158,7 @@ class SpatialAugmentations(BaseModule):
         self.prob = float(prob)
         self.device = device or torch.device('cpu')
         defaults = {
-            'translation_frac': 0.10,        # fraction of axis length
+            'translation_frac': 0.10,        # normalized (-1..1): shifts by half of it
             'max_z_angle_deg': 30.0,
             'max_random_angle_deg': 359.0,
             'zoom_range': (0.9, 1.1),
@@ -315,7 +315,7 @@ class SpatialAugmentations(BaseModule):
                 # shear
                 shx = aug['shear_x'] if aug['do_shear'] else 0.0
                 shy = aug['shear_y'] if aug['do_shear'] else 0.0
-                # translation normalized - we sampled tx as fraction of axis length; leave as-is
+                # translation normalized (-1..1) - tx was sampled in those units; leave as-is
                 tx = aug['tx'] if aug['do_translate'] else 0.0
                 ty = aug['ty'] if aug['do_translate'] else 0.0
                 # Build 2x3 matrix

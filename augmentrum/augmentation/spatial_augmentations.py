@@ -110,7 +110,8 @@ class SpatialAugmentations(BaseModule):
         prob: Bernoulli probability to activate each augmentation
         device: unused; tensors stay wherever the caller put them. Kept for
                 already live (important on GPU); set it to force a device.
-        translation_frac: max translation as fraction of axis length
+        translation_frac: max translation in normalized coordinates, where the axis spans
+                -1..1: a value f shifts by up to f / 2 of the axis length
         max_z_angle_deg: max z-axis rotation for the data pipeline (degrees)
         max_random_angle_deg: max random rotation angle (degrees)
         zoom_min, zoom_max: bounds of the zoom factor range
@@ -471,8 +472,8 @@ class SpatialAugmentations(BaseModule):
         "L_i = N_i * pixdim_i", requiring "p_in = R p_out" gives
         "n_in = D^-1 R D n_out".  So the linear block is conjugated by
         "S = diag(L_i)" — the factor of 2 cancels.  The translation column is
-        left alone: "translation_frac" already means "fraction of axis length",
-        which is the per-axis semantics we want.
+        left alone: "translation_frac" is already in each axis' own normalized
+        units (a fraction of half its length), the per-axis semantics we want.
         """
         d = self.dim
         lengths = np.array(

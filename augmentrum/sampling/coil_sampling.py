@@ -314,7 +314,8 @@ class Augmented(MapSource):
     Args:
         source: The array to move - synthetic, supplied or measured.
         rotation_deg: Largest turn to apply, in degrees.
-        shift_frac: Largest offset, as a fraction of the field of view.
+        shift_frac: Largest offset in normalized coordinates (the field of view spans
+            -1..1): a value f moves by up to f / 2 of the field of view.
         seed: Fixes the sequence. Placements still vary from call to call.
 
     Examples:
