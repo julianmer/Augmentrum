@@ -599,12 +599,12 @@ def side_labels(ax, items, x, gap, x_from=None):
 
 
 def family_panels(R, draw, xlabel, ylabel, name, label_x, band=None, xlog=False, ylim=None,
-                  xlim=None, xticks=None, note=None, *, groups):
+                  xlim=None, xticks=None, note=None, label_from=None, *, groups):
     """
     One panel per module family, every condition in it, labelled at the line ends:
     draw(ax, cond, colour, marker) -> the line's last y, for no augmentation (grey) and each
     condition of *groups* [(title, [(cond, label, colour, marker)])]; *band* (lo, hi) shaded:
-    the tools' range.
+    the tools' range; *label_from*: the lines' last x, to connect each to its label.
     """
     from matplotlib.patches import Patch
     from matplotlib.lines import Line2D
@@ -634,7 +634,7 @@ def family_panels(R, draw, xlabel, ylabel, name, label_x, band=None, xlog=False,
         grid(ax, 'y')
     lo, hi = flat[0].get_ylim()
     for ax, items in labels:                      # after every panel set the shared limits
-        side_labels(ax, items, label_x, 0.1 * (hi - lo))
+        side_labels(ax, items, label_x, 0.1 * (hi - lo), label_from)
     handles = [Line2D([], [], color=NONE_COLOR, lw=1.1, label='No augmentation (every panel)')]
     if band is not None:
         handles.append(Patch(color=TOOL_BAND, label='FSL-MRS, LCModel, Osprey (range)'))
@@ -648,7 +648,7 @@ def family_panels(R, draw, xlabel, ylabel, name, label_x, band=None, xlog=False,
             ax.set_xlabel(xlabel)
     for ax in axes[:, 0]:
         ax.set_ylabel(ylabel)
-    fig.tight_layout(rect=(0, 0, 1, 0.9), h_pad=0.7, w_pad=0.3)
+    fig.tight_layout(rect=(0, 0, 1, 0.94), h_pad=0.7, w_pad=0.3)
     save(fig, R.args.out, name)
     plt.close(fig)
 
@@ -710,6 +710,7 @@ def paper_metabolite_grid(R, n, metric, name, conds, names):
 
 def paper_bias(R, n, name):
     """Estimated against true totals on the MOSAE scale, with the regression numbers."""
+    from matplotlib.patheffects import withStroke
     plt = paper_style()
     ser = paper_series(R, n)
     fig, axes = plt.subplots(len(PAPER_TOTALS), len(ser),
@@ -730,7 +731,8 @@ def paper_bias(R, n, name):
                     color=color, lw=1.3, zorder=3)
             ax.text(0.04, 0.97, f"CCC {num(s['ccc'])}\nα {num(s['alpha'])}  β {num(s['beta'])}"
                                 f"\nR² {num(s['r2'])}  σ {num(s['sigma'])}",
-                    transform=ax.transAxes, ha='left', va='top', fontsize=6.5, linespacing=1.2)
+                    transform=ax.transAxes, ha='left', va='top', fontsize=6.5, linespacing=1.2,
+                    zorder=4, path_effects=[withStroke(linewidth=1.8, foreground='white')])
             ax.set_xlim(lim)
             ax.set_ylim(lim)
             ax.set_aspect('equal')
@@ -1218,6 +1220,8 @@ def paper_distributions(R, n, name):
     ax.tick_params(axis='y', length=0)
     ax.spines['left'].set_visible(False)
     ax.set_xlabel(f'MOSAE per test spectrum, networks at {subjects(n)}')
+    ax.text(0.0, 1.02, 'Box: quartiles; line: median; dot: mean; whiskers: 5th to 95th percentile',
+            transform=ax.transAxes, ha='left', va='bottom', color=REF_TEXT)
     grid(ax, 'x')
     save(fig, R.args.out, name)
     plt.close(fig)
@@ -1337,9 +1341,10 @@ def grid_families(R, metric, ylabel, name):
         return fold_band(ax, NS, [fold_scores(R, c, n, metric) for n in NS], color, marker,
                          ms=3, lw=1.1)
     tools = [tool_score(R, m, metric) for m, *_ in PAPER_TOOLS]
-    family_panels(R, draw, 'In-vivo training subjects', ylabel, name, 8.5,
-                  band=(min(tools), max(tools)), xticks=NS, groups=grid_groups(),
-                  note='Mean over the folds; band: ± standard error')
+    family_panels(R, draw, 'In-vivo training subjects', ylabel, name, 9.2,
+                  band=(min(tools), max(tools)), xlim=(NS[0] - 0.4, NS[-1] + 0.4), xticks=NS,
+                  groups=grid_groups(), note='Mean over the folds; band: ± standard error',
+                  label_from=NS[-1] + 0.15)
 
 
 def grid_gain(R, name):
@@ -1433,10 +1438,12 @@ def grid_convergence(R, n, name, bins=60):
     late = np.concatenate([v[s >= 1e4].mean(1) for s, v in shown if np.any(s >= 1e4)] or
                           [v.mean(1) for _, v in shown])
     lo, hi = late.min(), late.max()
-    family_panels(R, draw, 'Training steps', 'Selection MOSAE', name, 3e6, xlog=True,
-                  xlim=(1e3, 2.2e6), ylim=(lo - 0.05 * (hi - lo), hi + 0.05 * (hi - lo)),
-                  note=f'Networks trained on {subjects(n)}; mean over the folds, band: ± SE',
-                  groups=grid_groups())
+    family_panels(R, draw, 'Training steps', 'Selection MOSAE', name, 4e6, xlog=True,
+                  xlim=(1e3, 2.2e6), xticks=10.0 ** np.arange(3, 7),
+                  ylim=(lo - 0.05 * (hi - lo), hi + 0.05 * (hi - lo)),
+                  note=f'Networks trained on {subjects(n)}; mean over the folds, band: ± standard '
+                       'error; early values above the axis are cut',
+                  groups=grid_groups(), label_from=S.GRID_STEPS)
 
 
 def grid_table(R, name):
