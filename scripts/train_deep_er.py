@@ -127,7 +127,7 @@ ARMS = {
 SPATIAL_KINDS = ('translation', 'rotation', 'zoom', 'anisotropic', 'shear', 'flip')
 SPATIAL = dict(
     prob=0.5,                 # each transform, independently, per pull
-    translation_frac=0.05,    # of the axis length (~9 mm in x)
+    translation_frac=0.05,    # shifts by up to 2.5 % of the axis length (~4.5 mm in x)
     max_z_angle_deg=15.0,     # in-plane rotation about z
     zoom_min=0.9, zoom_max=1.1,
     shear_max=0.05,
@@ -141,8 +141,8 @@ PAUL = dict(
     zoom_min=0.8, zoom_max=1.2,
 )
 #: The interpolation control (spatial_ablation.py's shift): a translation within a voxel in every
-#: pull (1/64 of each axis: one voxel in plane, half a voxel through it), which smooths the scan as
-#: any warp does and leaves the geometry alone.
+#: pull (up to 1/128 of each axis: half a voxel in plane, a quarter through it), which smooths
+#: the scan as any warp does and leaves the geometry alone.
 SHIFT = dict(kinds=('translation',), prob=1.0, translation_frac=1 / 64)
 #: The challenge's matrix, for the translation in millimetres.
 MATRIX = (64, 64, 32)
@@ -764,10 +764,10 @@ class SpatialTransforms(SpatialAugmentations):
         for s in specs:
             if not on('translation', s, 'do_translate'):
                 s.update(do_translate=False, tx=0.0, ty=0.0, tz=0.0)
-            elif self.translation_mm:                 # the parent drew fractions of 1
-                s.update(tx=s['tx'] * self.translation_mm / fov[0],
-                         ty=s['ty'] * self.translation_mm / fov[1],
-                         tz=s['tz'] * self.translation_mm / fov[2])
+            elif self.translation_mm:       # the parent drew fractions of 1 (half the axis)
+                s.update(tx=s['tx'] * 2 * self.translation_mm / fov[0],
+                         ty=s['ty'] * 2 * self.translation_mm / fov[1],
+                         tz=s['tz'] * 2 * self.translation_mm / fov[2])
             if not on('rotation', s, 'do_z_rot'):
                 s.update(do_z_rot=False, z_angle_deg=0.0)
             if not on('rotation3d', s, 'do_random_csm_rot'):
@@ -2190,10 +2190,11 @@ LCMODEL_VAL_VOXELS = 128
 
 def low_rank(fids, mask, rank: int = LOW_RANK):
     """FIDs (X, Y, Z, T) with the brain's kept at its *rank* strongest spatial x temporal
-    components, Deep-ER's pipeline step between the reconstruction and the fit."""
-    u, s, vh = torch.linalg.svd(fids[mask], full_matrices=False)
+    components, Deep-ER's pipeline step between the reconstruction and the fit. In double
+    precision: in single, near-equal components at the cut swap with the CPU's thread count."""
+    u, s, vh = torch.linalg.svd(fids[mask].to(torch.complex128), full_matrices=False)
     out = fids.clone()
-    out[mask] = (u[:, :rank] * s[:rank]) @ vh[:rank]
+    out[mask] = ((u[:, :rank] * s[:rank]) @ vh[:rank]).to(fids.dtype)
     return out
 
 
