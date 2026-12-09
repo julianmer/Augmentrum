@@ -34,6 +34,7 @@ import torch
 import torch.nn.functional as F
 
 import svs_ablation as svs
+import svs_figures as svf
 
 
 #**************#
@@ -65,7 +66,8 @@ RATIOS = {'tNAA': ('NAA', 'NAAG'), 'tCho': ('PCh', 'GPC'), 'Glx': ('Glu', 'Gln')
 TRAIN = dict(svs.TRAIN, batch=4, max_steps=100_000, eval_every=5000)    # batch: scans per step
 
 #: the grid's transforms, each with probability 1/2 per scan, sizes as in the reconstruction study
-#: (0.05 of the field of view is 0.8 voxels); read by sinc interpolation, which keeps the noise
+#: (a translation_frac of 0.05 shifts by up to 2.5 % of the field of view, 0.4 voxels); read by
+#: sinc interpolation, which keeps the noise
 SPATIAL = {'spatial_augmentations': dict(dim=3, prob=0.5, interpolation='sinc',
                                          translation_frac=0.05, max_z_angle_deg=15.0,
                                          max_random_angle_deg=0.0, zoom_min=0.9, zoom_max=1.1,
@@ -597,6 +599,235 @@ def report(args):
     print(f'\n{table}')
 
 
+#*************#
+#   figures   #
+#*************#
+GRID_DIR = 'results/chbh/spatial_grid'
+LOSO_DIR = 'results/chbh/spatial_grid_n7'       # grid.py --loso: 7 subjects, one held out per fold
+SIZES = N_SUBJECTS + (7,)
+FIGURES = 'results/chbh/figures/spatial_grid'
+#: the spatial grid's networks (its grid.py variants): (variant, label, colour, marker)
+GRID_NETS = (('none', 'No augmentation', svf.NONE_COLOR, 'o'),
+             ('shift', 'Sub-voxel shift', svf.BEST_SINGLE_COLOR, 's'),
+             ('spatial', 'Spatial transforms', svf.AUGMENTRUM, '^'))
+EARLY = ('No augmentation,\nstopped early', '#999999', 'v')
+FSL = ('FSL-MRS', '#EE7733')
+NOTE = 'Mean over the folds; band: ± standard error'
+
+
+def grid_runs(grid_dir, fsl_dir):
+    """
+    The spatial grid's runs {(variant, n, fold): history, the held-out ratios at every evaluation
+    on the voxels FSL-MRS fitted in every run, the evaluation of lowest held-out loss}, and
+    FSL-MRS' ratios on those voxels per fold.
+    """
+    runs, fsl = {}, {}
+    for variant, *_ in GRID_NETS:
+        for path in glob.glob(os.path.join(grid_dir, variant, 'runs', '*', 'result.json')):
+            with open(path) as f:
+                result = json.load(f)
+            fold, run_dir = result['config']['fold'], os.path.dirname(path)
+            if fold not in fsl:
+                fsl[fold] = fsl_ratios(np.load(os.path.join(run_dir, 'predictions.npz'))['voxels'],
+                                       fsl_dir)
+            ok = np.isfinite(fsl[fold]).all((1, 2))
+            kept = np.load(os.path.join(run_dir, 'predictions_history.npz'))
+            runs[variant, result['config']['n_subjects'], fold] = dict(
+                history=result['history'], ratios=kept['ratios'][:, ok], best=int(kept['best']))
+    return runs, {fold: r[np.isfinite(r).all((1, 2))] for fold, r in fsl.items()}
+
+
+def at(run, k, metric):
+    """A run's *metric* ('mosae', 'icc_mean' or 'icc_<ratio>') at its evaluation *k*."""
+    return run['history'][k]['test_mosae'] if metric == 'mosae' else scores(run['ratios'][k])[metric]
+
+
+def folds(runs, variant, n):
+    return [runs[key] for key in sorted(runs) if key[:2] == (variant, n)]
+
+
+def against_subjects(ax, runs, fsl, metric, label_x):
+    """The networks at their last step and no augmentation stopped early against the training
+    subjects, FSL-MRS dashed where *metric* is a repeatability; labelled at *label_x*."""
+    items = []
+    for variant, text, color, marker in GRID_NETS + (('none', *EARLY),):
+        early = text == EARLY[0]
+        values = [[at(r, r['best'] if early else -1, metric) for r in folds(runs, variant, n)]
+                  for n in SIZES]
+        items.append((svf.fold_band(ax, SIZES, values, color, marker,
+                                    lw=1.0 if early else 1.2), text, color))
+    if metric != 'mosae':
+        y = np.mean([scores(r)[metric] for r in fsl.values()])
+        ax.axhline(y, color=FSL[1], lw=1.2, ls=svf.DASH, zorder=1)
+        items.append((y, *FSL))
+    if label_x is not None:
+        lo, hi = ax.get_ylim()
+        svf.side_labels(ax, items, label_x, 0.09 * (hi - lo), x_from=7.15)
+    ax.set_xlim(0.7, 7.3)
+    ax.set_xticks(SIZES)
+    ax.set_xlabel('In-vivo training subjects')
+    svf.grid(ax, 'y')
+
+
+def fig_subjects(runs, fsl, out):
+    """Test MOSAE and the held-out repeatability against the training subjects."""
+    plt = svf.paper_style()
+    fig, axes = plt.subplots(1, 2, figsize=(svf.COL2, 2.6), gridspec_kw=dict(wspace=1.0))
+    for ax, metric, ylabel in ((axes[0], 'mosae', 'Test MOSAE'),
+                               (axes[1], 'icc_mean', 'Repeatability, mean ICC')):
+        against_subjects(ax, runs, fsl, metric, 7.75)
+        ax.set_ylabel(ylabel)
+    axes[0].text(0.0, 1.03, NOTE + '; 7 subjects: eight folds, one subject held out each',
+                 transform=axes[0].transAxes, ha='left', va='bottom', color=svf.REF_TEXT)
+    svf.save(fig, out, 'chbh_subjects')
+    plt.close(fig)
+
+
+def fig_ratios(runs, fsl, out):
+    """The held-out repeatability of every ratio against the training subjects."""
+    plt = svf.paper_style()
+    fig, axes = plt.subplots(1, len(RATIOS), figsize=(svf.COL2, 2.1), sharey=True,
+                             gridspec_kw=dict(wspace=0.25))
+    for i, (ax, key) in enumerate(zip(axes, RATIOS)):
+        against_subjects(ax, runs, fsl, f'icc_{key}', 7.75 if i == len(RATIOS) - 1 else None)
+        ax.set_title(f'{svf.label(key)} / tCr')
+        ax.set_xlabel('')
+    fig.supxlabel('In-vivo training subjects', y=-0.04)
+    axes[0].set_ylabel('Repeatability, ICC')
+    axes[0].text(0.0, 1.16, NOTE, transform=axes[0].transAxes, ha='left', va='bottom',
+                 color=svf.REF_TEXT)
+    svf.save(fig, out, 'chbh_ratios')
+    plt.close(fig)
+
+
+def fig_gain(runs, out):
+    """What each augmentation changes against no augmentation, fold by fold (the same held-out
+    subjects), both at the last step: the folds as dots, their mean +- SE."""
+    plt = svf.paper_style()
+    fig, axes = plt.subplots(1, 2, figsize=(svf.COL2, 2.6), gridspec_kw=dict(wspace=0.35))
+    for ax, metric, ylabel, change in (
+            (axes[0], 'mosae', 'Test MOSAE against\nno augmentation [%] (↓ better)',
+             lambda v, b: 100 * (v - b) / b),
+            (axes[1], 'icc_mean', 'Mean ICC against\nno augmentation (↑ better)',
+             lambda v, b: v - b)):
+        for (variant, text, color, marker), dx in zip(GRID_NETS[1:], (-0.12, 0.12)):
+            for n in SIZES:
+                d = np.array([change(at(runs[variant, n, fold], -1, metric),
+                                     at(runs['none', n, fold], -1, metric))
+                              for v, m, fold in sorted(runs)
+                              if (v, m) == (variant, n) and ('none', n, fold) in runs])
+                m, se = svf.mean_se(d)
+                ax.plot(np.full(len(d), n + dx), d, ls='none', marker=marker, ms=2.4,
+                        mfc='white', mec=color, mew=0.6, alpha=0.8, zorder=2)
+                ax.errorbar(n + dx, m, yerr=se, fmt=marker, color=color, ms=4, mec='white',
+                            mew=0.4, elinewidth=1.0, capsize=0, zorder=3,
+                            label=text if n == SIZES[0] else None)
+        ax.axhline(0, color=svf.NONE_COLOR, lw=0.9, zorder=1)
+        ax.set_xlim(0.5, 7.5)
+        ax.set_xticks(SIZES)
+        ax.set_xlabel('In-vivo training subjects')
+        ax.set_ylabel(ylabel)
+        svf.grid(ax, 'y')
+    axes[0].legend(loc='lower left', ncol=3, bbox_to_anchor=(0.0, 1.0), handletextpad=0.2,
+                   columnspacing=1.0)
+    axes[1].text(1.0, 1.03, 'Open: the folds; filled: their mean ± standard error',
+                 transform=axes[1].transAxes, ha='right', va='bottom', color=svf.REF_TEXT)
+    svf.save(fig, out, 'chbh_gain')
+    plt.close(fig)
+
+
+def fig_training(runs, out):
+    """Test MOSAE and the held-out repeatability over training, one column per training-set
+    size; no augmentation's evaluation of lowest held-out loss marked in every fold."""
+    plt = svf.paper_style()
+    fig, axes = plt.subplots(2, len(SIZES), figsize=(svf.COL2, 3.8), sharex=True,
+                             sharey='row', gridspec_kw=dict(wspace=0.12, hspace=0.12))
+    for row, (metric, ylabel) in enumerate((('mosae', 'Test MOSAE'),
+                                            ('icc_mean', 'Repeatability, mean ICC'))):
+        for col, n in enumerate(SIZES):
+            ax, items = axes[row, col], []
+            for variant, text, color, _ in GRID_NETS:
+                rs = folds(runs, variant, n)
+                if not rs:
+                    continue
+                steps = np.array([h['step'] for h in rs[0]['history']]) / 1000
+                values = [[at(r, k, metric) for r in rs] for k in range(len(steps))]
+                items.append((svf.fold_band(ax, steps, values, color), text, color))
+            for r in folds(runs, 'none', n):
+                ax.plot(r['history'][r['best']]['step'] / 1000, at(r, r['best'], metric),
+                        ls='none', marker=EARLY[2], ms=3.4, mfc='white', mec=svf.NONE_COLOR,
+                        mew=0.8, zorder=4)
+            if row == 0:
+                ax.set_title(svf.subjects(n))
+            if col == 0:
+                ax.set_ylabel(ylabel)
+            if col == len(SIZES) - 1:
+                lo, hi = ax.get_ylim()
+                svf.side_labels(ax, items, 44, 0.08 * (hi - lo))
+            svf.grid(ax, 'y')
+    axes[0, 0].set_xlim(0, 41)
+    fig.supxlabel('Training steps [thousands]', y=0.0)
+    axes[0, 0].text(0.0, 1.17, NOTE + '; open triangles: no augmentation at its lowest held-out '
+                    'loss, each fold', transform=axes[0, 0].transAxes, ha='left', va='bottom',
+                    color=svf.REF_TEXT)
+    svf.save(fig, out, 'chbh_training')
+    plt.close(fig)
+
+
+def fig_maps(grid_dir, fsl_dir, n, out, fold=0, run=0):
+    """
+    The ratio maps of fold *fold*'s first held-out subject in one run: FSL-MRS and the networks
+    trained on *n* subjects (last step), one row per ratio on FSL-MRS' range, the voxels FSL-MRS
+    left without a total creatine fit blank in every map.
+    """
+    plt = svf.paper_style()
+    maps = {}
+    for variant, text, color, _ in GRID_NETS:
+        path, = glob.glob(os.path.join(grid_dir, variant, 'runs', f'*__n{n}__f{fold}__s0',
+                                       'predictions.npz'))
+        pred = np.load(path)
+        maps[text] = pred['ratios'][:, run]
+    voxels = pred['voxels']
+    maps = {FSL[0]: fsl_ratios(voxels, fsl_dir)[:, run], **maps}
+    subject = voxels[:, 0].min()
+    here = (voxels[:, 0] == subject) & np.isfinite(maps[FSL[0]]).all(1)
+    colors = {FSL[0]: FSL[1], **{text: color for _, text, color, _ in GRID_NETS}}
+    fig, axes = plt.subplots(len(RATIOS), len(maps), figsize=(svf.COL2 * 0.62, 5.6),
+                             gridspec_kw=dict(wspace=0.05, hspace=0.12))
+    for r, key in enumerate(RATIOS):
+        lo, hi = np.percentile(maps[FSL[0]][here, r], [2, 98])
+        for c, (text, m) in enumerate(maps.items()):
+            image = np.full((16, 16), np.nan)
+            image[voxels[here, 1], voxels[here, 2]] = m[here, r]
+            ax = axes[r, c]
+            im = ax.imshow(image.T, cmap='magma', vmin=lo, vmax=hi, origin='lower')
+            ax.set_xticks([])
+            ax.set_yticks([])
+            for spine in ax.spines.values():
+                spine.set_visible(False)
+            if r == 0:
+                ax.set_title(text.replace(' ', '\n', 1), color=colors[text], fontsize=7)
+        axes[r, 0].set_ylabel(f'{svf.label(key)} / tCr')
+        fig.colorbar(im, ax=axes[r].tolist(), fraction=0.03, pad=0.02)
+    fig.suptitle(f'Held-out sub-{subject:02d}, run {run + 1}; networks trained on '
+                 f'{svf.subjects(n)}', x=0.02, y=0.94, ha='left', fontsize=7,
+                 color=svf.REF_TEXT)
+    svf.save(fig, out, f'chbh_maps_n{n}')
+    plt.close(fig)
+
+
+def figures(args):
+    """The spatial grid's figures."""
+    runs, fsl = grid_runs(args.grid, args.fsl_dir)
+    runs.update(grid_runs(args.loso, args.fsl_dir)[0])
+    fig_subjects(runs, fsl, args.out)
+    fig_gain(runs, args.out)
+    fig_training(runs, args.out)
+    fig_ratios(runs, fsl, args.out)
+    for n in (1, 6):
+        fig_maps(args.grid, args.fsl_dir, n, args.out)
+
+
 #**********#
 #   main   #
 #**********#
@@ -641,9 +872,17 @@ def main(argv=None):
     p.add_argument('--out', default=OUT)
     p.add_argument('--fsl-dir', default=FSL_DIR, help="fsl_mrsi's output folders, one per scan")
 
+    p = sub.add_parser('figures', help="the spatial grid's figures")
+    p.add_argument('--grid', default=GRID_DIR, help="the spatial grid's output, one folder per "
+                   'variant')
+    p.add_argument('--loso', default=LOSO_DIR, help="the grid's 7-subject runs (grid.py --loso)")
+    p.add_argument('--fsl-dir', default=FSL_DIR, help="fsl_mrsi's output folders, one per scan")
+    p.add_argument('--out', default=FIGURES)
+
     args = ap.parse_args(argv)
-    if args.cmd in ('report', 'rows', 'testset'):
-        return {'report': report, 'rows': rows, 'testset': testset}[args.cmd](args)
+    if args.cmd in ('report', 'rows', 'testset', 'figures'):
+        return {'report': report, 'rows': rows, 'testset': testset,
+                'figures': figures}[args.cmd](args)
     torch.set_num_threads(int(os.environ.get('OMP_NUM_THREADS', 4)))
     cfg = dict(TRAIN, **vars(args))
     if args.cmd == 'train':
