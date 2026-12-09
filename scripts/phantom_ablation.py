@@ -311,6 +311,19 @@ def load_bigbrain(path, size=128, n_slices=8):
 # metrics.csv and belong in a table, not burned into a PNG), lower-case (a) (b)
 # panel letters so a caption can refer to them, no colored chrome, and a
 # consistent gray ramp. Titles stay short enough to read at column width.
+#: the trajectories the library names differently from how every figure calls them
+TITLES = {'rosette_2d_petals': 'Rosette', 'cones_3d_rosette': 'Rosette on cones',
+          '3d_egg_rosette': 'Rosette on a sphere', 'floret_3d': 'FLORET'}
+
+
+def _title(name):
+    """A panel title, in sentence case: a trajectory's library name as every figure calls it
+    ('stack_of_stars' -> 'Stack of stars'), any other label as it is."""
+    text = TITLES.get(name) or (
+        name.replace('_2d', '').replace('_3d', '').replace('3d_', '').replace('_', ' '))
+    return text[0].upper() + text[1:]
+
+
 def _bare_axes(ax):
     """Strip an image axis down to the image."""
     ax.set_xticks([])
@@ -398,8 +411,9 @@ SPATIAL_ABLATIONS = (
     ('translate y',   dict(do_translate=True, ty=0.15)),
     ('translate z',   dict(do_translate=True, tz=0.25)),
     ('rotate 20 deg', dict(do_z_rot=True, z_angle_deg=20.0)),
-    ('zoom in 1.25x', dict(do_zoom=True, zoom_xyz=(1.25, 1.25, 1.25))),
-    ('zoom out 0.8x', dict(do_zoom=True, zoom_xyz=(0.8, 0.8, 0.8))),
+    # zoom_xyz scales where each output voxel samples from: 0.8 magnifies 1.25x
+    ('zoom in 1.25x', dict(do_zoom=True, zoom_xyz=(0.8, 0.8, 0.8))),
+    ('zoom out 0.8x', dict(do_zoom=True, zoom_xyz=(1.25, 1.25, 1.25))),
     ('shear xy 0.15', dict(do_shear=True, shear_xy=(0.15, 0.0))),
     ('flip x',        dict(do_flip=True, flip_x=True)),
     ('flip y',        dict(do_flip=True, flip_y=True)),
@@ -437,7 +451,10 @@ def ablate_sampling(vol, config):
             continue
         us = KspaceUndersampling(ksp_mode='cartesian', acceleration_factor=accel,
                                  acs_frac=0.06, us_seed=config['seed'])
-        out, _ = us.process_tensor(x.clone())
+        k = torch.fft.fftshift(torch.fft.fftn(x, dim=(1, 2, 3), norm='ortho'), dim=(1, 2, 3))
+        out, _ = us.process_tensor(k)                 # the module masks centred k-space
+        out = torch.fft.ifftn(torch.fft.ifftshift(out, dim=(1, 2, 3)), dim=(1, 2, 3),
+                              norm='ortho')
         img = np.abs(_from_nifti_layout(out))
         kept = float(us.last_masks_[0].mean())
         results.append((f'{accel:g}x', img[:, :, mid],
@@ -540,6 +557,16 @@ def _decimation_mask(name, meta, n_total, accel):
         mask = np.zeros(n_total, dtype=bool)
         for si in _even_indices(n_shells, keep):
             mask[starts[si]:starts[si + 1]] = True
+        return mask
+    if 'petals_per_cone' in meta:
+        # Whole cones, evenly spread over the polar angle: a stride through the cone-major
+        # shot list instead keeps petals at a drifting azimuth on each cone, which bunches them
+        per = int(meta['petals_per_cone'])
+        n_cones = n_total // per
+        keep = max(1, min(n_cones, int(round(n_cones / accel))))
+        mask = np.zeros(n_total, dtype=bool)
+        for c in _even_indices(n_cones, keep):
+            mask[c * per:(c + 1) * per] = True
         return mask
     if tt.startswith('stack_of_'):
         n_inplane = int(meta['n_inplane_shots'])
@@ -977,23 +1004,51 @@ def ablate_interpolator(vol, config, interpolator=None):
 # closed rings, then lines through the center, then one continuous curve, then
 # overlapping petals. Reading left to right is reading up that progression.
 PANEL_2D = (
-    ('cartesian_2d',        'cartesian',     {}),
-    ('concentric_rings_2d', 'rings',         {'n_shots': 48}),
-    ('radial_2d',           'radial',        {'n_shots': 192}),
-    ('spiral_2d',           'spiral',        {'n_shots': 96, 'ordering': 'linear'}),
-    ('rosette_2d_petals',   'rosette',       {'n_shots': 96}),
+    ('cartesian_2d',        'Cartesian',        {}),
+    ('concentric_rings_2d', 'Concentric rings', {'n_shots': 48}),
+    ('radial_2d',           'Radial',           {'n_shots': 192}),
+    ('spiral_2d',           'Spiral',           {'n_shots': 96, 'ordering': 'linear'}),
+    ('rosette_2d_petals',   'Rosette',          {'n_shots': 96}),
 )
-# The three ways of taking a 2-D pattern to 3-D, all built from the rosette that
-# already has a column in the 2-D block: stack it along kz, wrap it onto cone
-# surfaces, or distribute its petals over a sphere. Picking three variants of one
-# in-plane pattern rather than three unrelated trajectories is what makes the
-# comparison mean something — the only thing differing is how kz is covered.
+# Two ways of taking a 2-D pattern to 3-D, both built from the rosette that
+# already has a column in the 2-D block: stack it along kz or wrap it onto cone
+# surfaces. Picking variants of one in-plane pattern rather than unrelated
+# trajectories is what makes the comparison mean something — the only thing
+# differing is how kz is covered. (The rosette on a sphere, 3d_egg_rosette, is
+# left out: at 16 times its starting shots its coverage was still growing, so it
+# has no fully sampled row to thin from.)
 PANEL_3D = (
-    ('stack_of_rosettes',   'stacked',       {'n_shots': 24}),
-    ('cones_3d_rosette',    'on cones',      {'n_shots': 864}),
-    ('3d_egg_rosette',      'on a sphere',   {'n_shots': 984}),
+    ('stack_of_rosettes',   'Stack of rosettes', {'n_shots': 24}),
+    ('cones_3d_rosette',    'Rosette on cones',  {'n_shots': 864}),
 )
 PANEL_TRAJECTORIES = PANEL_2D + PANEL_3D
+
+
+def _fully_sampled(name, header, params, target=0.95, doublings=4):
+    """
+    The shot count the panel's R = 1 row uses: the smallest doubling of *params*' n_shots
+    whose bins cover *target* of what the trajectory reaches at 2**doublings times as many.
+
+    The counts above are where each trajectory starts, not full sampling: there the 3-D
+    rosettes touch only 36-47% of the bins they can reach, so their R = 1 was already about
+    four times undersampled and thinning them further barely showed. Calibrated here, every
+    column thins from full coverage of its own reach.
+    """
+    from augmentrum.sampling import TrajectoryRegistry
+
+    if 'n_shots' not in params:
+        return dict(params)
+
+    def bins(factor):
+        shots, meta = TrajectoryRegistry.generate(
+            name, header, dict(params, n_shots=params['n_shots'] * factor))
+        return _grid_coverage(shots, np.ones(len(shots), bool), meta)[0]
+
+    reach = bins(2 ** doublings)
+    for k in range(doublings + 1):
+        if (bins(2 ** k) & reach).sum() >= target * reach.sum():
+            return dict(params, n_shots=params['n_shots'] * 2 ** k)
+
 
 def _pattern_shots(shots, mask, meta):
     """
@@ -1068,7 +1123,9 @@ def ablate_nufft_panel(vol, config):
     bar = tqdm(total=len(PANEL_TRAJECTORIES) * len(config['panel_accelerations']),
                desc='     measuring', unit='cell', leave=False)
     for name, label, params in PANEL_TRAJECTORIES:
-        shots, meta = TrajectoryRegistry.generate(name, header, dict(params))
+        shots, meta = TrajectoryRegistry.generate(name, header,
+                                                  _fully_sampled(name, header, params))
+        bar.write(f"     {label:<14} R = 1 at {len(shots)} shots")
         full = np.ones(len(shots), bool)
         columns.append((name, label, _pattern_shots(shots, full, meta)))
 
@@ -1164,7 +1221,7 @@ def _label_families(fig, gs, pad_pt=17.0):
     # The 3-D block is three variants of ONE in-plane pattern, so the family
     # header names it and the column labels carry only what distinguishes them.
     for label, lo, hi in (('2-D', 0, n_2d),
-                          ('3-D rosette', n_2d + 1, len(PANEL_TRAJECTORIES) + 1)):
+                          ('3-D', n_2d + 1, len(PANEL_TRAJECTORIES) + 1)):
         box = gs[0, lo:hi].get_position(fig)
         fig.text(0.5 * (box.x0 + box.x1), box.y1 + y_pad, label,
                  ha='center', va='bottom', fontsize=11)
@@ -1343,7 +1400,7 @@ def _panel_grid(results, title, save_path, name, n_cols=4, reference=None):
         label, img = results[i][0], results[i][1]
         ax.imshow(np.rot90(np.abs(img)), cmap='gray', vmin=0, vmax=vmax,
                   interpolation='nearest')
-        ax.set_title(label, fontsize=10, pad=6)
+        ax.set_title(_title(label), fontsize=10, pad=6)
         _bare_axes(ax)
 
     fig.tight_layout(h_pad=2.2, w_pad=0.5)
@@ -1421,7 +1478,7 @@ def plot_trajectory_3d(entries, title, save_path, name, max_pts=6000):
             c = np.column_stack([c, np.zeros(len(c))])
         ax.scatter(c[:, 0], c[:, 1], c[:, 2], s=0.4, c='#333333',
                    alpha=0.35, linewidths=0, rasterized=True)
-        ax.set_title(label, fontsize=10, pad=6)
+        ax.set_title(_title(label), fontsize=10, pad=6)
         ax.set_xticklabels([]); ax.set_yticklabels([]); ax.set_zticklabels([])
         ax.set_xlabel('$k_x/k_{x,max}$', fontsize=8, labelpad=-12)
         ax.set_ylabel('$k_y/k_{y,max}$', fontsize=8, labelpad=-12)
@@ -1484,7 +1541,7 @@ def plot_trajectory_ablation(results, title, save_path, name, reference=None):
             m = m[..., m.shape[-1] // 2]
         axes[0][i].imshow(np.rot90(m.astype(float)), cmap='gray', vmin=0, vmax=1,
                           interpolation='nearest')
-        axes[0][i].set_title(label, fontsize=10, pad=6)
+        axes[0][i].set_title(_title(label), fontsize=10, pad=6)
         axes[1][i].imshow(np.rot90(np.abs(img)), cmap='gray', vmin=0, vmax=vmax,
                           interpolation='nearest')
         for r in (0, 1):
@@ -1580,7 +1637,7 @@ def plot_nufft_ablation(results, save_path, name, reference, max_pts=6000):
     ax_ref = fig.add_subplot(gs[:, 0])
     ax_ref.imshow(np.rot90(np.abs(reference)), cmap='gray', vmin=0, vmax=vmax,
                   interpolation='nearest')
-    ax_ref.set_title('fully sampled', fontsize=10, pad=6)
+    ax_ref.set_title('Fully sampled', fontsize=10, pad=6)
     _bare_axes(ax_ref)
 
     n_bins = int(np.asarray(reference).shape[0])
@@ -1595,7 +1652,7 @@ def plot_nufft_ablation(results, save_path, name, reference, max_pts=6000):
         ax.set_xlim(-1.05, 1.05)
         ax.set_ylim(-1.05, 1.05)
         ax.set_aspect('equal')
-        ax.set_title(label, fontsize=10, pad=6)
+        ax.set_title(_title(label), fontsize=10, pad=6)
         ax.set_xticks([]); ax.set_yticks([])
         for spine in ax.spines.values():
             spine.set_visible(False)
