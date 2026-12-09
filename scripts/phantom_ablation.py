@@ -1123,18 +1123,29 @@ def ablate_nufft_panel(vol, config):
     bar = tqdm(total=len(PANEL_TRAJECTORIES) * len(config['panel_accelerations']),
                desc='     measuring', unit='cell', leave=False)
     for name, label, params in PANEL_TRAJECTORIES:
-        shots, meta = TrajectoryRegistry.generate(name, header,
-                                                  _fully_sampled(name, header, params))
+        fully = _fully_sampled(name, header, params)
+        shots, meta = TrajectoryRegistry.generate(name, header, fully)
         bar.write(f"     {label:<14} R = 1 at {len(shots)} shots")
         full = np.ones(len(shots), bool)
         columns.append((name, label, _pattern_shots(shots, full, meta)))
 
         for accel in config['panel_accelerations']:
-            mask = full if accel <= 1.0 else _decimation_mask(name, meta, len(shots), accel)
-            rec, target = _nufft_cell(vol, shots, mask, meta, osf)
-            _, cov = _grid_coverage(shots, mask, meta)
+            if accel > 1.0 and 'petals_per_cone' in meta:
+                # Fewer cones, drawn anew. Each cone is turned by the golden angle against the
+                # one before, so keeping every R-th cone of the full set turns neighbours by R
+                # golden angles and bunches the petals in azimuth: the error then jumped with R
+                # (7.6, 10.6, 8.5, 15.0 % at R = 2, 4, 6, 8) where it rises steadily here
+                # (7.1, 7.8, 8.5, 9.1 %).
+                kept, kmeta = TrajectoryRegistry.generate(
+                    name, header, dict(fully, n_shots=round(len(shots) / accel)))
+                mask = np.ones(len(kept), bool)
+            else:
+                kept, kmeta = shots, meta
+                mask = full if accel <= 1.0 else _decimation_mask(name, meta, len(shots), accel)
+            rec, target = _nufft_cell(vol, kept, mask, kmeta, osf)
+            _, cov = _grid_coverage(kept, mask, kmeta)
             err = nrmse(target, rec)
-            cells[(accel, name)] = (rec, _pattern_shots(shots, mask, meta),
+            cells[(accel, name)] = (rec, _pattern_shots(kept, mask, kmeta),
                                     dict(trajectory=name, acceleration=accel,
                                          nrmse=err, kept=cov, shots=int(mask.sum())))
             bar.set_postfix_str(f"{label} R={accel:g}")
@@ -1256,7 +1267,7 @@ def plot_nufft_panel(columns, cells, config, reference, save_path, name, insets=
         if insets and np.asarray(pattern).shape[1] < 3:
             _draw_zoom_inset(ax, np.asarray(pattern), n_bins)
         if c == 0:
-            ax.set_ylabel('sampling', fontsize=9)
+            ax.set_ylabel('Sampling', fontsize=9)
             ax.yaxis.set_visible(True)
 
         for r, accel in enumerate(accels, start=1):
@@ -1302,7 +1313,7 @@ def plot_nufft_panel_paired(columns, cells, config, reference, save_path, name,
             if i == 0:
                 ax.set_title(label, fontsize=9, pad=4)
             if c == 0:
-                ax.set_ylabel(f'$R$ = {accel:g}\nk-space', fontsize=8)
+                ax.set_ylabel(f'$R$ = {accel:g}\nSampling', fontsize=8)
                 ax.yaxis.set_visible(True)
 
             ax = fig.add_subplot(gs[2 * i + 1, gc])
@@ -1310,7 +1321,7 @@ def plot_nufft_panel_paired(columns, cells, config, reference, save_path, name,
                       interpolation='nearest')
             _bare_axes(ax)
             if c == 0:
-                ax.set_ylabel(f'$R$ = {accel:g}\nimage', fontsize=8)
+                ax.set_ylabel(f'$R$ = {accel:g}\nImage', fontsize=8)
                 ax.yaxis.set_visible(True)
                 ax.set_yticks([])
 
@@ -1497,6 +1508,10 @@ def plot_trajectory_3d(entries, title, save_path, name, max_pts=6000):
     return _save(fig, save_path, name)
 
 
+# The two curves are drawn at the size and in the type of the other studies' line plots
+_CURVE_SIZE = (4.4, 2.9)
+
+
 def plot_acceleration_curve(rows, title, save_path, name):
     """
     Reconstruction error against acceleration.
@@ -1509,11 +1524,12 @@ def plot_acceleration_curve(rows, title, save_path, name):
     are captioned in LaTeX, so a drawn-in title would be duplicated in print.
     """
     accel = [r['acceleration'] for r in rows]
-    fig, ax = plt.subplots(figsize=(5.6, 3.6))
+    fig, ax = plt.subplots(figsize=_CURVE_SIZE)
     ax.plot(accel, [r['nrmse'] for r in rows], 'o-', color='#333333',
-            linewidth=1.6, markersize=5)
-    ax.set_xlabel('acceleration factor', fontsize=10)
-    ax.set_ylabel('NRMSE (%)', fontsize=10)
+            linewidth=1.5, markersize=4)
+    ax.set_xlabel('Acceleration factor', fontsize=7.5)
+    ax.set_ylabel('NRMSE [%]', fontsize=7.5)
+    ax.tick_params(labelsize=7)
     ax.grid(True, alpha=0.25, linewidth=0.6)
     for spine in ('top', 'right'):
         ax.spines[spine].set_visible(False)
@@ -1547,8 +1563,8 @@ def plot_trajectory_ablation(results, title, save_path, name, reference=None):
         for r in (0, 1):
             _bare_axes(axes[r][i])
 
-    axes[0][0].set_ylabel('k-space mask', fontsize=10)
-    axes[1][0].set_ylabel('reconstruction', fontsize=10)
+    axes[0][0].set_ylabel('K-space mask', fontsize=10)
+    axes[1][0].set_ylabel('Reconstruction', fontsize=10)
     for r in (0, 1):
         axes[r][0].yaxis.set_visible(True)
         axes[r][0].set_yticks([])
@@ -1660,7 +1676,7 @@ def plot_nufft_ablation(results, save_path, name, reference, max_pts=6000):
         # few bins wide and subsampling can empty it.
         _draw_zoom_inset(ax, full, n_bins)
         if i == 1:
-            ax.set_ylabel('sampling pattern', fontsize=10)
+            ax.set_ylabel('Sampling pattern', fontsize=10)
             ax.yaxis.set_visible(True)
 
         for r, img in ((1, gridded), (2, nufft)):
@@ -1669,7 +1685,7 @@ def plot_nufft_ablation(results, save_path, name, reference, max_pts=6000):
                       interpolation='nearest')
             _bare_axes(ax)
             if i == 1:
-                ax.set_ylabel('nearest-bin gridding' if r == 1 else 'NUFFT', fontsize=10)
+                ax.set_ylabel('Nearest-bin gridding' if r == 1 else 'NUFFT', fontsize=10)
                 ax.yaxis.set_visible(True)
                 ax.set_yticks([])
 
@@ -1681,12 +1697,13 @@ def plot_interpolation_curve(rows, save_path, name):
     """Interpolator error against k-space oversampling, on a log axis."""
     osf = [r[0] for r in rows]
     err = [100.0 * r[1] for r in rows]
-    fig, ax = plt.subplots(figsize=(5.6, 3.6))
-    ax.semilogy(osf, err, 'o-', color='#333333', linewidth=1.6, markersize=5)
-    ax.set_xlabel('k-space grid oversampling', fontsize=10)
-    ax.set_ylabel('sampling error (%)', fontsize=10)
+    fig, ax = plt.subplots(figsize=_CURVE_SIZE)
+    ax.semilogy(osf, err, 'o-', color='#333333', linewidth=1.5, markersize=4)
+    ax.set_xlabel('K-space grid oversampling', fontsize=7.5)
+    ax.set_ylabel('Sampling error [%]', fontsize=7.5)
     ax.set_xticks(osf)
     ax.set_xticklabels([f'{o:g}x' for o in osf])
+    ax.tick_params(labelsize=7)
     ax.grid(True, alpha=0.25, linewidth=0.6, which='both')
     for spine in ('top', 'right'):
         ax.spines[spine].set_visible(False)
