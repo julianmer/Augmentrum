@@ -662,8 +662,8 @@ def fig_interpolation(data_dir, out, angle=7.0, patch=(104, 150, 40), air=24):
 
 def grid_runs(out):
     """
-    The grid's runs {(model, condition, acceleration, subjects): the run's history and, where
-    'test' has scored it, its scores on the test subjects, a mean per subject}.
+    The grid's runs {(model, condition, acceleration, subjects): {seed: the run's history and,
+    where 'test' has scored it, its scores on the test subjects, a mean per subject}}.
     """
     runs = {}
     for path in glob.glob(os.path.join(out, 'runs', '*', 'result.json')):
@@ -676,31 +676,41 @@ def grid_runs(out):
                 for row in csv.DictReader(f):
                     scores.setdefault(row['scan'].split('_')[0], []).append(
                         [float(row[m]) for m in SCORES])
-        runs[c['model'], c['condition'], c['acceleration'], c['n_subjects']] = dict(
+        cell = runs.setdefault((c['model'], c['condition'], c['acceleration'], c['n_subjects']), {})
+        cell[c['seed']] = dict(
             history=result['history'], **dict(zip(SCORES, np.array(
                 [np.mean(v, 0) for _, v in sorted(scores.items())]).reshape(-1, len(SCORES)).T)))
     return runs
 
 
 def test_ssim(runs, model, condition, acceleration, n):
-    """A run's SSIM per test subject, empty while the run is not scored."""
-    return runs.get((model, condition, acceleration, n), {}).get('ssim', np.empty(0))
+    """A cell's scored runs {seed: the SSIM per test subject}."""
+    cell = runs.get((model, condition, acceleration, n), {})
+    return {seed: run['ssim'] for seed, run in sorted(cell.items()) if len(run['ssim'])}
+
+
+def gains(runs, model, condition, acceleration, n):
+    """What *condition* changes in a cell's test SSIM against no augmentation trained on the same
+    seed (the same subjects), subject by subject: {seed: the change per test subject}."""
+    ours, none = (test_ssim(runs, model, c, acceleration, n) for c in (condition, 'none'))
+    return {seed: ours[seed] - none[seed] for seed in ours if seed in none}
 
 
 def grid_table(runs, out):
     """Every scored run (CSV): its test scores as the mean over the test subjects, the SSIM with
     its standard error and its change against no augmentation, subject by subject."""
     rows = []
-    for (model, condition, acceleration, n), run in sorted(runs.items()):
-        none = runs.get((model, 'none', acceleration, n), {})
-        if len(run['ssim']):
-            row = dict(model=model, condition=condition, acceleration=acceleration, subjects=n,
-                       test_subjects=len(run['ssim']), **{m: run[m].mean() for m in SCORES})
-            row['ssim_se'] = svf.mean_se(run['ssim'])[1]
-            row['ssim_gain'], row['ssim_gain_se'] = (
-                svf.mean_se(run['ssim'] - none['ssim']) if len(none.get('ssim', ()))
-                else (np.nan, np.nan))
-            rows.append(row)
+    for (model, condition, acceleration, n), cell in sorted(runs.items()):
+        gain = gains(runs, model, condition, acceleration, n)
+        for seed, run in sorted(cell.items()):
+            if len(run['ssim']):
+                row = dict(model=model, condition=condition, acceleration=acceleration,
+                           subjects=n, seed=seed, test_subjects=len(run['ssim']),
+                           **{m: run[m].mean() for m in SCORES})
+                row['ssim_se'] = svf.mean_se(run['ssim'])[1]
+                row['ssim_gain'], row['ssim_gain_se'] = (
+                    svf.mean_se(gain[seed]) if seed in gain else (np.nan, np.nan))
+                rows.append(row)
     if rows:
         svs.write_curve(rows, os.path.join(out, 'mri_scores.csv'))
 
@@ -719,19 +729,27 @@ def panels(plt, height):
         ax.set_title(f'{NAMES[model]}, {acceleration}×', loc='left', fontsize=7.5)
         svf.grid(ax, 'y')
     fig.supxlabel('Training subjects', y=0.02, fontsize=7.5)
+    fig.text(0.9, 0.0, 'Filled: mean over the training seeds; open: each seed', ha='right',
+             va='top', color=svf.REF_TEXT)
     return fig, drawn
 
 
 def fig_subjects(runs, out):
-    """The test SSIM of every condition against the training subjects."""
+    """The test SSIM of every condition against the training subjects: the mean over the
+    training seeds, each seed open beside it."""
     plt = svf.paper_style()
     fig, drawn = panels(plt, 4.2)
     for ax, model, acceleration in drawn:
         for condition, text, color, marker in NETS:
-            scores = [test_ssim(runs, model, condition, acceleration, n) for n in N_SUBJECTS]
-            ax.plot([n for n, s in zip(N_SUBJECTS, scores) if len(s)],
-                    [s.mean() for s in scores if len(s)], '-', marker=marker, color=color,
-                    ms=3.4, lw=1.2, mec='white', mew=0.4, label=text)
+            scores = {n: [s.mean() for s in test_ssim(runs, model, condition, acceleration,
+                                                      n).values()] for n in N_SUBJECTS}
+            scores = {n: s for n, s in scores.items() if s}
+            ax.plot(list(scores), [np.mean(s) for s in scores.values()], '-', marker=marker,
+                    color=color, ms=3.4, lw=1.2, mec='white', mew=0.4, label=text)
+            for n, s in scores.items():
+                if len(s) > 1:
+                    ax.plot([n] * len(s), s, ls='none', marker=marker, ms=2.4, mfc='white',
+                            mec=color, mew=0.6, zorder=1)
         ax.set_ylabel('Test SSIM')
     drawn[0][0].legend(loc='lower left', ncol=len(NETS), bbox_to_anchor=(0.0, 1.12),
                        handletextpad=0.4, columnspacing=1.2)
@@ -740,34 +758,32 @@ def fig_subjects(runs, out):
 
 
 def fig_gain(runs, out):
-    """What each augmentation changes in the test SSIM against no augmentation, subject by
-    subject: the mean over the test subjects +- its standard error."""
+    """What each augmentation changes in the test SSIM against no augmentation: the mean over
+    the training seeds, each seed open beside it."""
     plt = svf.paper_style()
     fig, drawn = panels(plt, 4.2)
     for ax, model, acceleration in drawn:
         for (condition, text, color, marker), dx in zip(NETS[1:], (0.85, 1.0, 1.18)):
             for n in N_SUBJECTS:
-                ours, none = (test_ssim(runs, model, c, acceleration, n)
-                              for c in (condition, 'none'))
-                if len(ours) and len(none):
-                    m, se = svf.mean_se(ours - none)
-                    ax.errorbar(n * dx, m, yerr=se, fmt=marker, color=color, ms=4, mec='white',
-                                mew=0.4, elinewidth=1.0, capsize=0, zorder=3,
-                                label=text if n == N_SUBJECTS[0] else None)
+                gain = [g.mean() for g in gains(runs, model, condition, acceleration, n).values()]
+                if gain:
+                    ax.plot(n * dx, np.mean(gain), ls='none', marker=marker, color=color, ms=4,
+                            mec='white', mew=0.4, zorder=3,
+                            label=text if n == N_SUBJECTS[0] else None)
+                if len(gain) > 1:
+                    ax.plot([n * dx] * len(gain), gain, ls='none', marker=marker, ms=2.4,
+                            mfc='white', mec=color, mew=0.6, zorder=2)
         ax.axhline(0, color=svf.NONE_COLOR, lw=0.9, zorder=1)
         ax.set_ylabel('Test SSIM against\nno augmentation (↑ better)')
     drawn[0][0].legend(loc='lower left', ncol=len(NETS), bbox_to_anchor=(0.0, 1.12),
                        handletextpad=0.2, columnspacing=1.2)
-    drawn[1][0].text(1.0, 1.14, 'Mean over the test subjects ± standard error',
-                     transform=drawn[1][0].transAxes, ha='right', va='bottom',
-                     color=svf.REF_TEXT)
     svf.save(fig, out, 'mri_gain')
     plt.close(fig)
 
 
 def fig_training(runs, acceleration, out):
     """The validation SSIM over training at one acceleration: a row per network, a column per
-    number of training subjects."""
+    number of training subjects, a line per training seed."""
     plt = svf.paper_style()
     fig, axes = plt.subplots(len(MODELS), len(N_SUBJECTS), figsize=(svf.COL2, 3.8), sharex=True,
                              sharey='row', gridspec_kw=dict(wspace=0.1, hspace=0.14))
@@ -775,9 +791,11 @@ def fig_training(runs, acceleration, out):
         for col, n in enumerate(N_SUBJECTS):
             ax = axes[row, col]
             for condition, text, color, _ in NETS:
-                history = runs.get((model, condition, acceleration, n), {}).get('history', ())
-                ax.plot([h['step'] / 1000 for h in history], [h['val_ssim'] for h in history],
-                        color=color, lw=1.2, label=text)
+                cell = runs.get((model, condition, acceleration, n), {})
+                for seed, run in sorted(cell.items()):
+                    ax.plot([h['step'] / 1000 for h in run['history']],
+                            [h['val_ssim'] for h in run['history']], color=color, lw=1.2,
+                            label=text if seed == min(cell) else None)
             if row == 0:
                 ax.set_title(svf.subjects(n))
             svf.grid(ax, 'y')
