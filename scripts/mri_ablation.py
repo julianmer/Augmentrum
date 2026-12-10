@@ -654,7 +654,7 @@ def fig_interpolation(data_dir, out, angle=7.0, patch=(104, 150, 40), air=24):
         axes[1, col].set_xlabel(f'Noise in air: {100 * noise(im) / noise(image):.0f} %',
                                 color=color)
     fig.text(0.5, 0.02, f'Rotated by {angle:g}°. Noise in air: the standard deviation in the '
-             "four corners, of the scan's", ha='center', va='top', fontsize=6.5,
+             'four corners, against the scan as acquired', ha='center', va='top', fontsize=6.5,
              color=svf.REF_TEXT)
     svf.save(fig, out, 'mri_interpolation')
     plt.close(fig)
