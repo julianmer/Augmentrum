@@ -864,7 +864,8 @@ def figures(args):
     for acceleration in CENTRE:
         fig_training(runs, acceleration, args.figures)
     for model in MODELS:
-        fig_reconstructions(runs, args.out, args.data_dir, args.figures, model)
+        for n in N_SUBJECTS:
+            fig_reconstructions(runs, args.out, args.data_dir, args.figures, model, n=n)
 
 
 #**********#
