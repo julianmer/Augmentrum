@@ -525,6 +525,8 @@ def fold_subjects(fold):
     val = FOLDS[fold]
     rest = [s for s in SUBJECTS if s not in val]
     order = np.random.default_rng([SUBSET_SEED, fold]).permutation(len(rest))
+    if fold == 3:                               # else folds 2 and 3 both start on sub-01
+        order[:2] = order[1::-1]
     return [rest[i] for i in order], list(val)
 
 
