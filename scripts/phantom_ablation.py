@@ -315,7 +315,9 @@ def load_bigbrain(path, size=128, n_slices=8):
 # consistent gray ramp. Titles stay short enough to read at column width.
 #: the trajectories the library names differently from how every figure calls them
 TITLES = {'rosette_2d_petals': 'Rosette', 'cones_3d_rosette': 'Rosette on cones',
-          '3d_egg_rosette': 'Rosette on a sphere', 'floret_3d': 'FLORET'}
+          '3d_egg_rosette': 'Rosette on a sphere', 'floret_3d': 'FLORET',
+          'cones_3d': 'Spiral on cones', '3d_phyllotaxis': 'Radial, phyllotaxis',
+          'cartesian_3d': 'Cartesian'}
 
 
 def _title(name):
@@ -1030,8 +1032,16 @@ PANEL_3D = (
     ('stack_of_rosettes',   'Stack of rosettes', {'n_shots': 24}),
     ('cones_3d_rosette',    'Rosette on cones',  {'n_shots': 864, 'polar_min': 0.0,
                                                   'polar_max': np.pi}),
+    ('cones_3d',            'Spiral on cones',   {'n_shots': 27648, 'polar_min': 0.0,
+                                                  'polar_max': np.pi}),
 )
 PANEL_TRAJECTORIES = PANEL_2D + PANEL_3D
+# The third 3-D column is the spiral wrapped onto the same cones, the 3-D partner of the 2-D
+# spiral. Its R = 1 count is given, not calibrated: it covers 96 % of the bins that twice as
+# many arms reach, and the calibration's answer, that doubled count, is 7 million samples, whose
+# NUFFT needs about 110 GB. At 27648 arms of 128 samples it reads as many samples as the rosette
+# on cones does at its R = 1.
+PANEL_GIVEN = {'cones_3d'}
 
 
 def _fully_sampled(name, header, params, target=0.95, doublings=4):
@@ -1133,7 +1143,7 @@ def ablate_nufft_panel(vol, config):
     bar = tqdm(total=len(PANEL_TRAJECTORIES) * len(config['panel_accelerations']),
                desc='     measuring', unit='cell', leave=False)
     for name, label, params in PANEL_TRAJECTORIES:
-        fully = _fully_sampled(name, header, params)
+        fully = dict(params) if name in PANEL_GIVEN else _fully_sampled(name, header, params)
         shots, meta = TrajectoryRegistry.generate(name, header, fully)
         bar.write(f"     {label:<14} R = 1 at {len(shots)} shots")
         full = np.ones(len(shots), bool)
@@ -1172,6 +1182,8 @@ def ablate_nufft_panel(vol, config):
 # imshow accounts for 7% of the file and the scatter for the rest, so the cost
 # of the extra resolution buys the dots and almost nothing else.
 _PANEL_DPI = {'dpi': 300, 'pdf_dpi': 1200}
+# The panels are drawn at the text width of an A4 page, so their type prints at its drawn size
+_PANEL_WIDTH = 6.92
 
 
 def _pattern_axes(fig, gs_cell, pattern):
@@ -1186,7 +1198,7 @@ def _pattern_axes(fig, gs_cell, pattern):
 
     if pts.shape[1] < 3:
         ax = fig.add_subplot(gs_cell)
-        ax.scatter(pts[:, 0], pts[:, 1], s=0.30, c='#333333',
+        ax.scatter(pts[:, 0], pts[:, 1], s=0.10, c='#333333',
                    alpha=0.60, linewidths=0, rasterized=True)
         ax.set_xlim(-1.05, 1.05)
         ax.set_ylim(-1.05, 1.05)
@@ -1196,11 +1208,17 @@ def _pattern_axes(fig, gs_cell, pattern):
             spine.set_visible(False)
     else:
         ax = fig.add_subplot(gs_cell, projection='3d')
-        # Lighter than the 2-D panels because a 3-D trajectory carries an
-        # order of magnitude more samples; matching their alpha turns the
-        # fully-sampled sphere into a solid disc.
-        ax.scatter(pts[:, 0], pts[:, 1], pts[:, 2], s=0.16, c='#333333',
-                   alpha=0.16, linewidths=0, rasterized=True)
+        # Every sample of a fully sampled 3-D trajectory drawn in one grey is a black disc.
+        # Two things give it depth without thinning it: the quarter that faces the reader is
+        # cut away, which opens the inside, and each sample is shaded by its distance, so the
+        # near surface is dark and the far one fades. The samples stay faint enough that the
+        # body turns from solid to a wire frame as the shots are thinned.
+        elev, azim = np.radians(22), np.radians(38)
+        toward = np.array([np.cos(elev) * np.cos(azim), np.cos(elev) * np.sin(azim), np.sin(elev)])
+        pts = pts[(pts[:, 0] < 0) | (pts[:, 1] < 0)]
+        ax.scatter(pts[:, 0], pts[:, 1], pts[:, 2], s=0.05, c=pts @ toward, cmap='Greys',
+                   vmin=-4.5, vmax=1.6, alpha=0.10, linewidths=0, rasterized=True,
+                   depthshade=False)
         for lim in (ax.set_xlim, ax.set_ylim, ax.set_zlim):
             lim(-1.05, 1.05)
         ax.view_init(elev=22, azim=38)
@@ -1225,7 +1243,7 @@ def _panel_column(c):
     return c if c < len(PANEL_2D) else c + 1
 
 
-def _label_families(fig, gs, pad_pt=17.0):
+def _label_families(fig, gs, pad_pt=22.0):
     """
     Write '2-D' and '3-D' over their column blocks.
 
@@ -1244,7 +1262,7 @@ def _label_families(fig, gs, pad_pt=17.0):
                           ('3-D', n_2d + 1, len(PANEL_TRAJECTORIES) + 1)):
         box = gs[0, lo:hi].get_position(fig)
         fig.text(0.5 * (box.x0 + box.x1), box.y1 + y_pad, label,
-                 ha='center', va='bottom', fontsize=11)
+                 ha='center', va='bottom', fontsize=8.5)
 
 
 def plot_nufft_panel(columns, cells, config, reference, save_path, name, insets=False):
@@ -1263,7 +1281,8 @@ def plot_nufft_panel(columns, cells, config, reference, save_path, name, insets=
     """
     accels = list(config['panel_accelerations'])
     n_row = len(accels) + 1
-    fig = plt.figure(figsize=(1.5 * (len(columns) + 0.25), 1.58 * n_row))
+    cell = _PANEL_WIDTH / (len(columns) + 0.25)
+    fig = plt.figure(figsize=(_PANEL_WIDTH, 1.05 * cell * n_row))
     gs = _panel_grid_spec(fig, n_row)
     vmax = np.percentile(np.abs(reference), 99.9) or 1.0
     n_bins = int(np.asarray(reference).shape[0])
@@ -1272,11 +1291,11 @@ def plot_nufft_panel(columns, cells, config, reference, save_path, name, insets=
             tqdm(columns, desc=f'     drawing {name}', unit='col', leave=False)):
         gc = _panel_column(c)
         ax = _pattern_axes(fig, gs[0, gc], pattern)
-        ax.set_title(label, fontsize=9, pad=4)
+        ax.set_title(label.replace(' ', '\n', 1), fontsize=7, pad=3, linespacing=1.0)
         if insets and np.asarray(pattern).shape[1] < 3:
-            _draw_zoom_inset(ax, np.asarray(pattern), n_bins)
+            _draw_zoom_inset(ax, np.asarray(pattern), n_bins, size=1.5)
         if c == 0:
-            ax.set_ylabel('Sampling', fontsize=9)
+            ax.set_ylabel('Sampling', fontsize=7.5)
             ax.yaxis.set_visible(True)
 
         for r, accel in enumerate(accels, start=1):
@@ -1285,7 +1304,7 @@ def plot_nufft_panel(columns, cells, config, reference, save_path, name, insets=
                       vmin=0, vmax=vmax, interpolation='nearest')
             _bare_axes(ax)
             if c == 0:
-                ax.set_ylabel(f'$R$ = {accel:g}', fontsize=10)
+                ax.set_ylabel(f'$R$ = {accel:g}', fontsize=7.5)
                 ax.yaxis.set_visible(True)
                 ax.set_yticks([])
 
@@ -1305,7 +1324,8 @@ def plot_nufft_panel_paired(columns, cells, config, reference, save_path, name,
     """
     accels = list(config['panel_accelerations'])
     n_row = 2 * len(accels)
-    fig = plt.figure(figsize=(1.5 * (len(columns) + 0.25), 1.5 * n_row))
+    cell = _PANEL_WIDTH / (len(columns) + 0.25)
+    fig = plt.figure(figsize=(_PANEL_WIDTH, cell * n_row))
     gs = _panel_grid_spec(fig, n_row, hspace=0.04)
     vmax = np.percentile(np.abs(reference), 99.9) or 1.0
     n_bins = int(np.asarray(reference).shape[0])
@@ -1318,11 +1338,11 @@ def plot_nufft_panel_paired(columns, cells, config, reference, save_path, name,
 
             ax = _pattern_axes(fig, gs[2 * i, gc], pattern)
             if insets and np.asarray(pattern).shape[1] < 3:
-                _draw_zoom_inset(ax, np.asarray(pattern), n_bins)
+                _draw_zoom_inset(ax, np.asarray(pattern), n_bins, size=1.5)
             if i == 0:
-                ax.set_title(label, fontsize=9, pad=4)
+                ax.set_title(label.replace(' ', '\n', 1), fontsize=7, pad=3, linespacing=1.0)
             if c == 0:
-                ax.set_ylabel(f'$R$ = {accel:g}\nSampling', fontsize=8)
+                ax.set_ylabel(f'$R$ = {accel:g}\nSampling', fontsize=7)
                 ax.yaxis.set_visible(True)
 
             ax = fig.add_subplot(gs[2 * i + 1, gc])
@@ -1330,12 +1350,49 @@ def plot_nufft_panel_paired(columns, cells, config, reference, save_path, name,
                       interpolation='nearest')
             _bare_axes(ax)
             if c == 0:
-                ax.set_ylabel(f'$R$ = {accel:g}\nImage', fontsize=8)
+                ax.set_ylabel(f'$R$ = {accel:g}\nImage', fontsize=7)
                 ax.yaxis.set_visible(True)
                 ax.set_yticks([])
 
     _label_families(fig, gs)
     return _save(fig, save_path, name, **_PANEL_DPI)
+
+
+# One colour per panel trajectory (Paul Tol's muted scheme), in the panel's column order
+PANEL_COLORS = ('#332288', '#88CCEE', '#44AA99', '#117733', '#DDCC77',
+                '#CC6677', '#AA4499', '#882255')
+
+
+def plot_panel_curves(columns, cells, config, save_path, name):
+    """
+    The panel read as numbers: the error of every reconstruction in it against acceleration,
+    one line per trajectory, the 3-D ones dashed with open markers.
+
+    The error axis is linear and starts at zero: Cartesian at R = 1 is exact, and a logarithmic
+    axis spends half its height on that one point.
+    """
+    accels = list(config['panel_accelerations'])
+    fig, ax = plt.subplots(figsize=(4.8, 2.9))
+    for c, (traj, label, _pattern) in enumerate(columns):
+        flat = c < len(PANEL_2D)
+        ax.plot(accels, [cells[(a, traj)][2]['nrmse'] for a in accels],
+                'o-' if flat else 'o--', color=PANEL_COLORS[c], linewidth=1.4, markersize=3.8,
+                markerfacecolor=PANEL_COLORS[c] if flat else 'white',
+                label=('2-D  ' if flat else '3-D  ') + label)
+    ax.set_xscale('log', base=2)
+    ax.set_ylim(bottom=0)
+    ax.set_xticks(accels)
+    ax.set_xticklabels([f'{a:g}' for a in accels])
+    ax.set_xlabel('Acceleration factor $R$', fontsize=7.5)
+    ax.set_ylabel('NRMSE of the NUFFT reconstruction [%]', fontsize=7.5)
+    ax.tick_params(labelsize=7)
+    ax.grid(True, alpha=0.25, linewidth=0.6)
+    for spine in ('top', 'right'):
+        ax.spines[spine].set_visible(False)
+    ax.legend(loc='center left', bbox_to_anchor=(1.02, 0.5), fontsize=7, frameon=False,
+              handlelength=2.6)
+    fig.tight_layout()
+    return _save(fig, save_path, name)
 
 
 def _rms_extents(img):
@@ -1408,7 +1465,8 @@ def _panel_grid(results, title, save_path, name, n_cols=4, reference=None):
     """Grid of image panels. Metrics are not drawn — they go to metrics.csv."""
     n = len(results)
     n_rows = int(np.ceil(n / n_cols))
-    fig, axes = plt.subplots(n_rows, n_cols, figsize=(2.8 * n_cols, 3.0 * n_rows),
+    cell = _PANEL_WIDTH / n_cols
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(_PANEL_WIDTH, 1.07 * cell * n_rows),
                              squeeze=False)
     window_src = reference if reference is not None else results[0][1]
     vmax = np.percentile(np.abs(window_src), 99.5) or 1.0
@@ -1420,10 +1478,10 @@ def _panel_grid(results, title, save_path, name, n_cols=4, reference=None):
         label, img = results[i][0], results[i][1]
         ax.imshow(np.rot90(np.abs(img)), cmap='gray', vmin=0, vmax=vmax,
                   interpolation='nearest')
-        ax.set_title(_title(label), fontsize=10, pad=6)
+        ax.set_title(_title(label), fontsize=7.5, pad=3)
         _bare_axes(ax)
 
-    fig.tight_layout(h_pad=2.2, w_pad=0.5)
+    fig.tight_layout(h_pad=1.0, w_pad=0.3)
     return _save(fig, save_path, name)
 
 
@@ -1433,7 +1491,8 @@ def plot_slice_montage(vol, title, save_path, name, n_show=12):
     idx = np.unique(np.linspace(0, n_z - 1, min(n_show, n_z)).astype(int))
     n_cols = 6
     n_rows = int(np.ceil(len(idx) / n_cols))
-    fig, axes = plt.subplots(n_rows, n_cols, figsize=(2.2 * n_cols, 2.5 * n_rows),
+    cell = _PANEL_WIDTH / n_cols
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(_PANEL_WIDTH, 1.14 * cell * n_rows),
                              squeeze=False)
     vmax = np.percentile(np.abs(vol), 99.5) or 1.0
     for k, ax in enumerate(axes.ravel()):
@@ -1443,11 +1502,11 @@ def plot_slice_montage(vol, title, save_path, name, n_show=12):
         z = int(idx[k])
         ax.imshow(np.rot90(np.abs(vol[:, :, z])), cmap='gray', vmin=0, vmax=vmax,
                   interpolation='nearest')
-        ax.set_title(f'$z$ = {z}', fontsize=10, pad=6)
+        ax.set_title(f'$z$ = {z}', fontsize=7.5, pad=3)
         ax.set_xticks([]); ax.set_yticks([])
         for spine in ax.spines.values():
             spine.set_visible(False)
-    fig.tight_layout(h_pad=2.2, w_pad=0.5)
+    fig.tight_layout(h_pad=1.0, w_pad=0.3)
     return _save(fig, save_path, name)
 
 
@@ -1517,6 +1576,75 @@ def plot_trajectory_3d(entries, title, save_path, name, max_pts=6000):
     return _save(fig, save_path, name)
 
 
+# A few shots of each 3-D trajectory, small enough to follow by eye: per trajectory the
+# generator's parameters and how many shots to draw in grey behind the three in colour
+SHOT_PARAMS = {
+    'cartesian_3d':      ({}, 64),
+    'stack_of_stars':    ({'n_shots': 12}, 48),
+    'stack_of_spirals':  ({'n_shots': 32, 'ordering': 'linear'}, 24),
+    'stack_of_rosettes': ({'n_shots': 6}, 24),
+    'stack_of_rings':    ({'n_shots': 6}, 24),
+    'cones_3d':          ({'n_shots': 96, 'polar_min': 0.0, 'polar_max': np.pi}, 96),
+    'cones_3d_rosette':  ({'n_shots': 48, 'polar_min': 0.0, 'polar_max': np.pi}, 48),
+    '3d_egg_rosette':    ({'n_shots': 24}, 24),
+    'floret_3d':         ({'n_shots': 48}, 48),
+    '3d_phyllotaxis':    ({'n_shots': 160}, 160),
+}
+SHOT_COLORS = ('#009988', '#EE7733', '#332288')
+
+
+def plot_trajectory_shots(config, save_path, name):
+    """
+    The 3-D trajectories as a reader can follow them: a handful of shots in grey and three in
+    colour, on normalised axes.
+
+    The sampling panel draws every sample, which says how densely k-space is covered and turns
+    a fully sampled 3-D trajectory into a solid body. This figure answers the other question,
+    what one shot looks like and how the shots are arranged, so it thins on purpose: stacks show
+    four of their kz planes, the others an even subset of their shots.
+    """
+    from mpl_toolkits.mplot3d import Axes3D  # noqa: F401  (registers 3d proj)
+    from augmentrum.sampling import TrajectoryRegistry
+
+    nx = ny = config['size']
+    header = {"dim": [4, nx, ny, config['n_slices'], 1, 1, 1, 1],
+              "pixdim": [1.0] + list(config['voxel_mm']) + [1.0, 1.0, 1.0, 1.0],
+              "DwellTime": 0.83e-3, "SpectrometerFrequency": [127.732434e6]}
+    names = TRAJECTORIES_3D_STACK + TRAJECTORIES_3D_OTHER
+    fig = plt.figure(figsize=(_PANEL_WIDTH - 0.22, 3.2))        # the saved margin adds 0.2
+    for i, traj in enumerate(names):
+        params, grey = SHOT_PARAMS[traj]
+        shots, meta = TrajectoryRegistry.generate(traj, header, dict(params))
+        shots = [np.asarray(s, dtype=np.float64) for s in shots]
+        scale = np.abs(np.concatenate(shots)).max(axis=0)
+        shots = [s / scale for s in shots]
+        if 'n_kz_slices' in meta or traj == 'cartesian_3d':
+            planes = int(meta.get('n_kz_slices', config['n_slices']))
+            per = len(shots) // planes
+            inplane = _even_indices(per, min(per, 16))
+            keep = [z * per + k for z in _even_indices(planes, 4) for k in inplane]
+            colored = [keep[2 * len(inplane) + 1 + k * (len(inplane) // 3)] for k in range(3)]
+        else:
+            keep = list(_even_indices(len(shots), min(grey, len(shots))))
+            colored = [keep[k * len(keep) // 3] for k in range(3)]
+        ax = fig.add_subplot(2, len(TRAJECTORIES_3D_STACK), i + 1, projection='3d')
+        for k in keep:
+            ax.plot(*shots[k].T, color='#999999', lw=0.3, alpha=0.45)
+        for k, color in zip(colored, SHOT_COLORS):
+            ax.plot(*shots[k].T, color=color, lw=1.0)
+        for lim in (ax.set_xlim, ax.set_ylim, ax.set_zlim):
+            lim(-1.0, 1.0)
+        ax.view_init(elev=22, azim=38)
+        ax.set_box_aspect((1, 1, 1), zoom=1.35)
+        ax.set_axis_off()
+        ax.set_title(_title(traj), fontsize=7.5, pad=-2)
+    fig.subplots_adjust(left=0, right=1, bottom=0, top=0.95, wspace=0.0, hspace=0.08)
+    fig.text(0.99, -0.01, 'A subset of the shots in grey, three of them in colour; '
+             'axes normalised to the largest spatial frequency', ha='right', va='top',
+             fontsize=7, color='#666666')
+    return _save(fig, save_path, name, **_PANEL_DPI)
+
+
 # The two curves are drawn at the size and in the type of the other studies' line plots
 _CURVE_SIZE = (4.4, 2.9)
 
@@ -1536,8 +1664,16 @@ def plot_acceleration_curve(rows, title, save_path, name):
     fig, ax = plt.subplots(figsize=_CURVE_SIZE)
     ax.plot(accel, [r['nrmse'] for r in rows], 'o-', color='#333333',
             linewidth=1.5, markersize=4)
-    ax.set_xlabel('Acceleration factor', fontsize=7.5)
-    ax.set_ylabel('NRMSE [%]', fontsize=7.5)
+    top = max(r['nrmse'] for r in rows)
+    for r in rows:
+        ax.annotate(f"{r['nrmse']:.1f}", (r['acceleration'], r['nrmse']),
+                    xytext=(5, -9 if r['nrmse'] > 0.05 * top else 2),
+                    textcoords='offset points', ha='left', fontsize=7, color='#666666')
+    ax.set_ylim(0, 1.05 * top)
+    ax.set_xlabel('Acceleration factor (k-space bins over bins kept)', fontsize=7.5)
+    ax.set_ylabel('NRMSE, zero-filled reconstruction [%]', fontsize=7.5)
+    ax.text(0.02, 0.95, 'Cartesian, variable density', transform=ax.transAxes, va='top',
+            fontsize=7, color='#666666')
     ax.tick_params(labelsize=7)
     ax.grid(True, alpha=0.25, linewidth=0.6)
     for spine in ('top', 'right'):
@@ -1556,7 +1692,8 @@ def plot_trajectory_ablation(results, title, save_path, name, reference=None):
     and the figure looks broken.
     """
     n = len(results)
-    fig, axes = plt.subplots(2, n, figsize=(2.4 * n, 5.4), squeeze=False)
+    fig, axes = plt.subplots(2, n, figsize=(_PANEL_WIDTH, 2.25 * _PANEL_WIDTH / n),
+                             squeeze=False)
     window_src = reference if reference is not None else results[0][1]
     vmax = np.percentile(np.abs(window_src), 99.9) or 1.0
 
@@ -1566,19 +1703,19 @@ def plot_trajectory_ablation(results, title, save_path, name, reference=None):
             m = m[..., m.shape[-1] // 2]
         axes[0][i].imshow(np.rot90(m.astype(float)), cmap='gray', vmin=0, vmax=1,
                           interpolation='nearest')
-        axes[0][i].set_title(_title(label), fontsize=10, pad=6)
+        axes[0][i].set_title(_title(label), fontsize=7, pad=3)
         axes[1][i].imshow(np.rot90(np.abs(img)), cmap='gray', vmin=0, vmax=vmax,
                           interpolation='nearest')
         for r in (0, 1):
             _bare_axes(axes[r][i])
 
-    axes[0][0].set_ylabel('K-space mask', fontsize=10)
-    axes[1][0].set_ylabel('Reconstruction', fontsize=10)
+    axes[0][0].set_ylabel('K-space mask', fontsize=7.5)
+    axes[1][0].set_ylabel('Reconstruction', fontsize=7.5)
     for r in (0, 1):
         axes[r][0].yaxis.set_visible(True)
         axes[r][0].set_yticks([])
 
-    fig.tight_layout(h_pad=2.2, w_pad=0.5)
+    fig.tight_layout(h_pad=1.0, w_pad=0.3)
     return _save(fig, save_path, name)
 
 
@@ -1597,7 +1734,7 @@ def _zoom_patch(pts, n_bins, radius=0.35, half_width=3.0):
     return center, half_width * step
 
 
-def _draw_zoom_inset(ax, pts, n_bins):
+def _draw_zoom_inset(ax, pts, n_bins, size=6.0):
     """
     Inset showing the Cartesian bin grid with the actual samples on top of it.
 
@@ -1615,14 +1752,14 @@ def _draw_zoom_inset(ax, pts, n_bins):
     lo_i = int(np.floor((cx - half + 1.0) * n_bins / 2.0))
     hi_i = int(np.ceil((cx + half + 1.0) * n_bins / 2.0))
     for i in range(lo_i, hi_i + 1):
-        axins.axvline((2 * i - n_bins) / n_bins, color='#bbbbbb', linewidth=0.4, zorder=0)
+        axins.axvline((2 * i - n_bins) / n_bins, color='#bbbbbb', linewidth=0.3, zorder=0)
     lo_j = int(np.floor((cy - half + 1.0) * n_bins / 2.0))
     hi_j = int(np.ceil((cy + half + 1.0) * n_bins / 2.0))
     for j in range(lo_j, hi_j + 1):
-        axins.axhline((2 * j - n_bins) / n_bins, color='#bbbbbb', linewidth=0.4, zorder=0)
+        axins.axhline((2 * j - n_bins) / n_bins, color='#bbbbbb', linewidth=0.3, zorder=0)
 
     inside = ((np.abs(pts[:, 0] - cx) <= half) & (np.abs(pts[:, 1] - cy) <= half))
-    axins.scatter(pts[inside, 0], pts[inside, 1], s=6.0, c='#333333',
+    axins.scatter(pts[inside, 0], pts[inside, 1], s=size, c='#333333',
                   linewidths=0, zorder=2)
     axins.set_xlim(cx - half, cx + half)
     axins.set_ylim(cy - half, cy + half)
@@ -1652,7 +1789,7 @@ def plot_nufft_ablation(results, save_path, name, reference, max_pts=6000):
     otherwise the noisier row sets its own and the two stop being comparable.
     """
     n = len(results)
-    fig = plt.figure(figsize=(2.4 * (n + 1), 7.8))
+    fig = plt.figure(figsize=(_PANEL_WIDTH, 3.25 * _PANEL_WIDTH / (n + 1)))
     gs = fig.add_gridspec(3, n + 1)
     vmax = np.percentile(np.abs(reference), 99.9) or 1.0
     rng = np.random.default_rng(0)
@@ -1662,7 +1799,7 @@ def plot_nufft_ablation(results, save_path, name, reference, max_pts=6000):
     ax_ref = fig.add_subplot(gs[:, 0])
     ax_ref.imshow(np.rot90(np.abs(reference)), cmap='gray', vmin=0, vmax=vmax,
                   interpolation='nearest')
-    ax_ref.set_title('Fully sampled', fontsize=10, pad=6)
+    ax_ref.set_title('Fully sampled', fontsize=7, pad=3)
     _bare_axes(ax_ref)
 
     n_bins = int(np.asarray(reference).shape[0])
@@ -1672,20 +1809,20 @@ def plot_nufft_ablation(results, save_path, name, reference, max_pts=6000):
         pts = full
         if pts.shape[0] > max_pts:               # seeded, so panels stay stable
             pts = pts[rng.choice(pts.shape[0], size=max_pts, replace=False)]
-        ax.scatter(pts[:, 0], pts[:, 1], s=0.8, c='#333333',
+        ax.scatter(pts[:, 0], pts[:, 1], s=0.2, c='#333333',
                    alpha=0.55, linewidths=0, rasterized=True)
         ax.set_xlim(-1.05, 1.05)
         ax.set_ylim(-1.05, 1.05)
         ax.set_aspect('equal')
-        ax.set_title(_title(label), fontsize=10, pad=6)
+        ax.set_title(_title(label), fontsize=7, pad=3)
         ax.set_xticks([]); ax.set_yticks([])
         for spine in ax.spines.values():
             spine.set_visible(False)
         # The inset uses every sample, not the thinned set: the window is only a
         # few bins wide and subsampling can empty it.
-        _draw_zoom_inset(ax, full, n_bins)
+        _draw_zoom_inset(ax, full, n_bins, size=1.5)
         if i == 1:
-            ax.set_ylabel('Sampling pattern', fontsize=10)
+            ax.set_ylabel('Sampling pattern', fontsize=7.5)
             ax.yaxis.set_visible(True)
 
         for r, img in ((1, gridded), (2, nufft)):
@@ -1694,11 +1831,11 @@ def plot_nufft_ablation(results, save_path, name, reference, max_pts=6000):
                       interpolation='nearest')
             _bare_axes(ax)
             if i == 1:
-                ax.set_ylabel('Nearest-bin gridding' if r == 1 else 'NUFFT', fontsize=10)
+                ax.set_ylabel('Nearest-bin gridding' if r == 1 else 'NUFFT', fontsize=7.5)
                 ax.yaxis.set_visible(True)
                 ax.set_yticks([])
 
-    fig.tight_layout(h_pad=2.2, w_pad=0.5)
+    fig.tight_layout(h_pad=1.0, w_pad=0.3)
     return _save(fig, save_path, name)
 
 
@@ -1708,8 +1845,11 @@ def plot_interpolation_curve(rows, save_path, name):
     err = [100.0 * r[1] for r in rows]
     fig, ax = plt.subplots(figsize=_CURVE_SIZE)
     ax.semilogy(osf, err, 'o-', color='#333333', linewidth=1.5, markersize=4)
-    ax.set_xlabel('K-space grid oversampling', fontsize=7.5)
-    ax.set_ylabel('Sampling error [%]', fontsize=7.5)
+    for o, e in zip(osf, err):
+        ax.annotate(f'{e:.2g}', (o, e), xytext=(5, 4), textcoords='offset points',
+                    fontsize=7, color='#666666')
+    ax.set_xlabel('Oversampling of the k-space grid the samples are read from', fontsize=7.5)
+    ax.set_ylabel('Error of the cubic interpolation [%]', fontsize=7.5)
     ax.set_xticks(osf)
     ax.set_xticklabels([f'{o:g}x' for o in osf])
     ax.tick_params(labelsize=7)
@@ -1755,6 +1895,9 @@ def run_ablation(config):
         print(f"  {name:12s} {vol.shape}  range {vol.min():.2f}..{vol.max():.2f}  "
               f"{n_unique}/{vol.shape[2]} distinct slices")
         print(f"               -> {plot_slice_montage(vol, f'{name}: slices through z', save_dir, f'{name}_slices')}")
+
+    print(f"  3-D trajectories, shot by shot -> "
+          f"{plot_trajectory_shots(config, save_dir, 'trajectories_3d_shots')}")
 
     for pname, vol in phantoms.items():
         print(f"\n╔══════════════════════════════════════════════════════════════════╗")
@@ -1860,6 +2003,8 @@ def run_ablation(config):
                                     nrmse=m['nrmse'], kept=m['kept'], shots=m['shots'],
                                     accel=m['acceleration']))
         panel_ref = vol[:, :, _display_slice(vol)]
+        p = plot_panel_curves(pcolumns, pcells, config, save_dir, f'{pname}_nufft_panel_curves')
+        print(f"     -> {p}")
         p = plot_nufft_panel(pcolumns, pcells, config, panel_ref, save_dir,
                              f'{pname}_nufft_panel')
         print(f"     -> {p}")
