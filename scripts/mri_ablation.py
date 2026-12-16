@@ -47,6 +47,7 @@ import svs_figures as svf
 #**************#
 DATA_DIR = 'data/m4raw'
 OUT = 'results/m4raw/ablation'
+MORE = 'results/m4raw/ablation2'            # the second ablation: long, ladder and transforms
 
 N_SUBJECTS = (1, 13, 128)                   # 1 %, 10 % and all of the training subjects
 VAL_SUBJECTS = 3                            # of the 30 validation subjects, scored while training
@@ -606,6 +607,15 @@ CONTRASTS = (('T101', 'T1w'), ('T201', 'T2w'), ('FLAIR01', 'FLAIR'))
 SCORES = ('ssim', 'psnr', 'nmse')
 AUGMENTED = NETS[1:]
 CELLS = [(model, acceleration) for model in MODELS for acceleration in CENTRE]
+#: the second ablation's conditions beside the grid's: (condition, label, colour)
+RANGES = (NETS[1][:3], NETS[3][:3],
+          ('augmentrum-x2', 'Augmentrum, ranges ×2', svf.AUGMENTRUM),
+          ('augmentrum-x4', 'Augmentrum, ranges ×4', svf.AUGMENTRUM),
+          ('augmentrum-wide', "Augmentrum, MRAugment's ranges", svf.AUGMENTRUM))
+SINGLE = (NETS[1][:3], NETS[2][:3]) + tuple(
+    (f'only-{kind}', f'{text} alone', svf.BEST_SINGLE_COLOR) for kind, text in (
+        ('flips', 'Flips'), ('quarters', 'Quarter turns'), ('translation', 'Translation'),
+        ('rotation', 'Rotation'), ('zoom', 'Scaling'), ('shear', 'Shearing')))
 #: no transform, as "draw" writes one
 STILL = dict(fliph=False, flipv=False, quarters=0, shift=[0.0, 0.0], angle=0.0, shear=[0.0, 0.0],
              scale=1.0)
@@ -997,6 +1007,52 @@ def fig_versus(runs, out):
            'against_mraugment', out)
 
 
+def fig_rows(runs, conditions, sizes, name, out, acceleration=8):
+    """
+    What each of *conditions* changes in the test SSIM against no augmentation trained on the
+    same subjects (the first training seed): every test subject and, as a bar with its value,
+    their mean; a row per network, a column per number of training subjects. Drawn once every
+    condition is scored.
+    """
+    gain = {(model, n, c): gains(runs, model, c, acceleration, n).get(0)
+            for model in MODELS for n in sizes for c, _, _ in conditions}
+    if any(g is None for g in gain.values()):
+        return
+    plt = svf.paper_style()
+    fig, axes = plt.subplots(len(MODELS), len(sizes), sharex='col', sharey=True,
+                             figsize=(svf.COL2, 0.4 * len(conditions) + 1.0),
+                             gridspec_kw=dict(wspace=0.12, hspace=0.12))
+    rng = np.random.default_rng(0)
+    for row, model in enumerate(MODELS):
+        for col, n in enumerate(sizes):
+            ax = axes[row, col]
+            ax.axvline(0, color=svf.NONE_COLOR, lw=0.9, zorder=1)
+            for y, (condition, _, color) in enumerate(conditions):
+                g = gain[model, n, condition]
+                ax.plot(g, y + rng.uniform(-0.2, 0.2, len(g)), 'o', ms=2.2, color=color,
+                        alpha=0.4, mew=0, zorder=2)
+                ax.plot([g.mean()] * 2, [y - 0.34, y + 0.34], color=color, lw=1.6, zorder=3)
+                ax.annotate(f'{g.mean():+.3f}', (g.max(), y), xytext=(3, 0),
+                            textcoords='offset points', va='center', color=color, fontsize=6.5)
+            ax.locator_params(axis='x', nbins=4)
+            if row == 0:
+                ax.set_title(svf.subjects(n))
+            svf.grid(ax, 'x')
+        axes[row, 0].set_yticks(range(len(conditions)), [text for _, text, _ in conditions])
+        for tick, (_, _, color) in zip(axes[row, 0].get_yticklabels(), conditions):
+            tick.set_color(color)
+        axes[row, 0].set_ylabel(NAMES[model])
+    axes[0, 0].invert_yaxis()
+    for ax in axes[0]:
+        lo, hi = ax.get_xlim()
+        ax.set_xlim(lo - 0.08 * (hi - lo), hi + 0.3 * (hi - lo))
+    fig.supxlabel('Test SSIM against no augmentation (→ better)', y=0.0, fontsize=7.5)
+    fig.text(0.9, -0.06, f'Dots: the 25 test subjects; bar and number: their mean. '
+             f'{acceleration}×, one training seed', ha='right', va='top', color=svf.REF_TEXT)
+    svf.save(fig, f'{out}/ablation', name)
+    plt.close(fig)
+
+
 def fig_scores(runs, out):
     """The test SSIM of every cell as a table, the mean over the training seeds: shaded by how
     far it lies under the best condition at that number of training subjects, the best in bold."""
@@ -1247,6 +1303,37 @@ def fig_full_data(runs, data_dir, out):
     plt.close(fig)
 
 
+def fig_long(runs, out, acceleration=8):
+    """
+    All training subjects over five times the grid's steps: the validation SSIM without
+    augmentation and with Augmentrum, with each run's test SSIM. Drawn once the runs are scored.
+    """
+    n = N_SUBJECTS[-1]
+    nets = (NETS[0], NETS[3])
+    if not all(test_ssim(runs, model, c, acceleration, n) for model in MODELS
+               for c, _, _, _ in nets):
+        return
+    plt = svf.paper_style()
+    fig, axes = plt.subplots(1, len(MODELS), figsize=(svf.COL2, 2.5),
+                             gridspec_kw=dict(wspace=0.28))
+    for ax, model in zip(axes, MODELS):
+        for condition, text, color, _ in nets:
+            run = runs[model, condition, acceleration, n][0]
+            ax.plot([h['step'] / 1000 for h in run['history']],
+                    [h['val_ssim'] for h in run['history']], color=color, lw=1.2,
+                    label=f"{text}, test SSIM {run['ssim'].mean():.4f}")
+        ax.axvline(TRAIN['max_steps'] / 1000, color=svf.REF, lw=0.8, ls=':')
+        ax.set_title(f'{NAMES[model]}, {acceleration}×', loc='left', fontsize=7.5)
+        ax.set_ylabel('Validation SSIM')
+        ax.legend(loc='lower right', handlelength=1.2)
+        svf.grid(ax, 'y')
+    fig.supxlabel('Training steps [thousands]', y=-0.04, fontsize=7.5)
+    fig.text(0.9, -0.1, f'Trained on {svf.subjects(n)}, one training seed; dotted: where the '
+             "grid's runs end", ha='right', va='top', color=svf.REF_TEXT)
+    svf.save(fig, f'{out}/diagnostics', 'long_training')
+    plt.close(fig)
+
+
 @torch.no_grad()
 def fig_reconstructions(runs, grid_dir, data_dir, out, model='varnet', acceleration=8, n=1,
                         size=64):
@@ -1329,6 +1416,12 @@ def figures(args):
     for model in MODELS:
         for n in N_SUBJECTS:
             fig_reconstructions(runs, args.out, args.data_dir, args.figures, model, n=n)
+    more = {part: grid_runs(os.path.join(args.more, part))
+            for part in ('long', 'ladder', 'transforms')}
+    fig_rows({**runs, **more['ladder']}, RANGES, N_SUBJECTS, 'ranges', args.figures)
+    fig_rows({**runs, **more['transforms']}, SINGLE, N_SUBJECTS[:2], 'single_transforms',
+             args.figures)
+    fig_long(more['long'], args.figures)
 
 
 #**********#
@@ -1364,6 +1457,7 @@ def main(argv=None):
     p = sub.add_parser('figures', help="the qualitative figures and the grid's")
     p.add_argument('--data-dir', default=DATA_DIR, help='the unpacked multicoil folders')
     p.add_argument('--out', default=OUT, help="the grid's output")
+    p.add_argument('--more', default=MORE, help="the second ablation's output")
     p.add_argument('--figures', default=FIGURES)
 
     args = ap.parse_args(argv)
