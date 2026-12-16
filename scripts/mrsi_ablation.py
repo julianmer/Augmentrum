@@ -214,10 +214,10 @@ class MRSIStream:
 #*************#
 #   scoring   #
 #*************#
-def ratios(theta, names):
-    """Concentrations (..., n) -> the "RATIOS" to total creatine (..., len(RATIOS))."""
+def ratios(theta, names, which=RATIOS):
+    """Concentrations (..., n) -> the ratios *which* to total creatine (..., len(which))."""
     total = lambda parts: sum(theta[..., names.index(p)] for p in parts)
-    return np.stack([total(parts) / total(TCR) for parts in RATIOS.values()], axis=-1)
+    return np.stack([total(parts) / total(TCR) for parts in which.values()], axis=-1)
 
 
 def repeatability(v):
@@ -233,27 +233,27 @@ def repeatability(v):
     return cv, (between - within) / (between + (runs - 1) * within)
 
 
-def scores(r):
-    """Ratios (V, runs, len(RATIOS)) -> {cv_<ratio>, icc_<ratio>, icc_mean}."""
+def scores(r, which=RATIOS):
+    """Ratios (V, runs, len(which)) -> {cv_<ratio>, icc_<ratio>, icc_mean}."""
     out = {}
-    for i, key in enumerate(RATIOS):
+    for i, key in enumerate(which):
         out[f'cv_{key}'], out[f'icc_{key}'] = repeatability(r[..., i])
-    out['icc_mean'] = float(np.mean([out[f'icc_{key}'] for key in RATIOS]))
+    out['icc_mean'] = float(np.mean([out[f'icc_{key}'] for key in which]))
     return out
 
 
 @torch.no_grad()
-def predict(net, model, x):
-    """Held-out voxels (V, runs, 2, T) -> their ratios (V, runs, len(RATIOS)), eval mode."""
+def predict(net, model, x, which=RATIOS):
+    """Held-out voxels (V, runs, 2, T) -> their ratios (V, runs, len(which)), eval mode."""
     net.eval()
     theta = net.predict(x.flatten(0, 1))[:, model.layout['con']]
     net.train()
-    return ratios(theta.reshape(*x.shape[:2], -1).double().cpu().numpy(), model.names)
+    return ratios(theta.reshape(*x.shape[:2], -1).double().cpu().numpy(), model.names, which)
 
 
-def fsl_ratios(voxels, fsl_dir=FSL_DIR):
+def fsl_ratios(voxels, fsl_dir=FSL_DIR, which=RATIOS):
     """
-    FSL-MRS' ratios at *voxels* (V, 3) in every run, (V, runs, len(RATIOS)); nan where its total
+    FSL-MRS' ratios at *voxels* (V, 3) in every run, (V, runs, len(which)); nan where its total
     creatine is not fitted to "FSL_CRLB_MAX" percent.
     """
     import nibabel as nib
@@ -264,7 +264,7 @@ def fsl_ratios(voxels, fsl_dir=FSL_DIR):
 
     total = lambda subject, run, parts: read(subject, run, 'concs/raw/' + '+'.join(parts))
 
-    out = np.full((len(voxels), len(RUNS), len(RATIOS)), np.nan)
+    out = np.full((len(voxels), len(RUNS), len(which)), np.nan)
     for subject in np.unique(voxels[:, 0]):
         here = voxels[:, 0] == subject
         i, j = voxels[here, 1], voxels[here, 2]
@@ -272,7 +272,7 @@ def fsl_ratios(voxels, fsl_dir=FSL_DIR):
             tcr = total(subject, run, TCR)[i, j]
             crlb = read(subject, run, 'uncertainties/' + '+'.join(TCR) + '_sd')[i, j]
             fitted = (tcr > 0) & (crlb > 0) & (crlb < FSL_CRLB_MAX)
-            for k, parts in enumerate(RATIOS.values()):
+            for k, parts in enumerate(which.values()):
                 with np.errstate(invalid='ignore', divide='ignore'):
                     out[here, r, k] = np.where(fitted, total(subject, run, parts)[i, j] / tcr,
                                                np.nan)
@@ -646,9 +646,10 @@ def folds(runs, variant, n):
     return [runs[key] for key in sorted(runs) if key[:2] == (variant, n)]
 
 
-def against_subjects(ax, runs, fsl, metric, label_x):
+def against_subjects(ax, runs, fsl, metric, label_x, gap=0.09):
     """The networks at their last step and no augmentation stopped early against the training
-    subjects, FSL-MRS dashed where *metric* is a repeatability; labelled at *label_x*."""
+    subjects, FSL-MRS dashed where *metric* is a repeatability; labelled at *label_x*, the labels
+    *gap* of the axis apart."""
     items = []
     for variant, text, color, marker in GRID_NETS + (('none', *EARLY),):
         early = text == EARLY[0]
@@ -662,7 +663,7 @@ def against_subjects(ax, runs, fsl, metric, label_x):
         items.append((y, *FSL))
     if label_x is not None:
         lo, hi = ax.get_ylim()
-        svf.side_labels(ax, items, label_x, 0.09 * (hi - lo), x_from=7.15)
+        svf.side_labels(ax, items, label_x, gap * (hi - lo), x_from=7.15)
     ax.set_xlim(0.7, 7.3)
     ax.set_xticks(SIZES)
     ax.set_xlabel('In-vivo training subjects')
@@ -689,7 +690,8 @@ def fig_ratios(runs, fsl, out):
     fig, axes = plt.subplots(1, len(RATIOS), figsize=(svf.COL2, 2.1), sharey=True,
                              gridspec_kw=dict(wspace=0.25))
     for i, (ax, key) in enumerate(zip(axes, RATIOS)):
-        against_subjects(ax, runs, fsl, f'icc_{key}', 7.75 if i == len(RATIOS) - 1 else None)
+        against_subjects(ax, runs, fsl, f'icc_{key}', 7.75 if i == len(RATIOS) - 1 else None,
+                         gap=0.13)
         ax.set_title(f'{svf.label(key)} / tCr')
         ax.set_xlabel('')
     fig.supxlabel('In-vivo training subjects', y=-0.04)
@@ -774,45 +776,368 @@ def fig_training(runs, out):
     plt.close(fig)
 
 
+FINE = 10                                    # display points per voxel (1 mm)
+#: every metabolite of the basis and the totals, as ratios to total creatine
+EVERY = {**RATIOS, **{n: (n,) for n in ('NAA', 'NAAG', 'Glu', 'Gln', 'GPC', 'PCh', 'GABA', 'Asp',
+                                         'Asc', 'Gly', 'Lac', 'PE', 'Scyllo', 'Tau')}}
+
+
+def run_path(grid_dir, variant, n, fold):
+    path, = glob.glob(os.path.join(grid_dir, variant, 'runs', f'*__n{n}__f{fold}__s0'))
+    return path
+
+
+def held_out(run_dir, which):
+    """A run's held-out voxels (V, 3) and their ratios *which* (V, runs, len(which)) by its
+    last weights."""
+    with open(os.path.join(run_dir, 'result.json')) as f:
+        cfg = json.load(f)['config']
+    model = svs.SignalModel(load_basis(cfg['basis_dir']), 'A')
+    net = svs.QuantNet(model, width=cfg['width'], depth=cfg['depth'],
+                       activation=cfg['activation'], dropout=cfg['dropout'])
+    net.load_state_dict(torch.load(os.path.join(run_dir, 'final.pt'), map_location='cpu'))
+    voxels = np.load(os.path.join(run_dir, 'predictions.npz'))['voxels']
+    xs = []
+    for subject in np.unique(voxels[:, 0]):
+        fid = scan_grid(subject, cfg['data_dir'])
+        i, j = voxels[voxels[:, 0] == subject, 1:].T
+        xs.append(torch.stack([svs.to_network(run[i, j]) for run in fid], dim=1))
+    return voxels, predict(net, model, torch.cat(xs), which)
+
+
+def scan_grid(subject, data_dir=DATA_DIR):
+    """A subject's three runs on the grid, (runs, 16, 16, T)."""
+    scans, _ = load_scans([f'sub-{subject:02d}'], data_dir)
+    return to_grid(torch.as_tensor(np.stack([np.asarray(s[:]) for s in scans])))
+
+
+def anatomy(subject, data_dir=DATA_DIR, slab=5):
+    """The T1-weighted image under a subject's MRSI slice on the grid's axes, "FINE" points per
+    voxel, averaged over *slab* depths of the slice."""
+    import nibabel as nib
+    from scipy.ndimage import map_coordinates
+
+    root = f'{data_dir}/sub-{subject:02d}'
+    t1 = nib.load(f'{root}/anat/sub-{subject:02d}_T1w.nii.gz')
+    grid = nib.load(f'{root}/mrs/sub-{subject:02d}_run-1_mrsi.nii.gz').affine
+    u = (np.arange(16 * FINE) + 0.5) / FINE - 0.5
+    at = np.stack(np.meshgrid(u, u, np.linspace(-0.4, 0.4, slab), indexing='ij'))
+    world = grid @ np.concatenate([at, np.ones_like(at[:1])]).reshape(4, -1)
+    image = map_coordinates(np.asarray(t1.dataobj, np.float32),
+                            (np.linalg.inv(t1.affine) @ world)[:3], order=1)
+    return image.reshape(at.shape[1:]).mean(-1)
+
+
+def draw_anatomy(ax, t1, voxels):
+    """The anatomy around *voxels* (V, 2), anterior up, the subject's right on the left."""
+    ax.imshow(t1.T, cmap='gray', extent=(-0.5, 15.5, 15.5, -0.5),
+              vmax=np.percentile(t1, 99.5), interpolation='bilinear')
+    (i0, j0), (i1, j1) = voxels.min(0) - 2.5, voxels.max(0) + 2.5
+    ax.set_xlim(i0, i1)
+    ax.set_ylim(j1, j0)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+
+
+def draw_map(ax, voxels, values, lo, hi, cmap='magma'):
+    """Voxel values over the anatomy, interpolated between the voxels' centres for display."""
+    from scipy.ndimage import zoom
+
+    image, filled = np.zeros((16, 16)), np.zeros((16, 16))
+    image[voxels[:, 0], voxels[:, 1]], filled[voxels[:, 0], voxels[:, 1]] = values, 1.0
+    fine = lambda a: zoom(a, FINE, order=1, mode='nearest', grid_mode=True)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        shown = np.where(np.kron(filled, np.ones((FINE, FINE))) > 0,
+                         fine(image) / fine(filled), np.nan)
+    return ax.imshow(shown.T, cmap=cmap, vmin=lo, vmax=hi, extent=(-0.5, 15.5, 15.5, -0.5),
+                     alpha=0.9, interpolation='nearest')
+
+
 def fig_maps(grid_dir, fsl_dir, n, out, fold=0, run=0):
     """
-    The ratio maps of fold *fold*'s first held-out subject in one run: FSL-MRS and the networks
-    trained on *n* subjects (last step), one row per ratio on FSL-MRS' range, the voxels FSL-MRS
-    left without a total creatine fit blank in every map.
+    The ratio maps of fold *fold*'s first held-out subject in one run over its anatomy: FSL-MRS
+    and the networks trained on *n* subjects (last step), one row per ratio on FSL-MRS' range,
+    in the voxels FSL-MRS fitted a total creatine in.
     """
     plt = svf.paper_style()
     maps = {}
     for variant, text, color, _ in GRID_NETS:
-        path, = glob.glob(os.path.join(grid_dir, variant, 'runs', f'*__n{n}__f{fold}__s0',
-                                       'predictions.npz'))
-        pred = np.load(path)
+        pred = np.load(os.path.join(run_path(grid_dir, variant, n, fold), 'predictions.npz'))
         maps[text] = pred['ratios'][:, run]
     voxels = pred['voxels']
     maps = {FSL[0]: fsl_ratios(voxels, fsl_dir)[:, run], **maps}
     subject = voxels[:, 0].min()
     here = (voxels[:, 0] == subject) & np.isfinite(maps[FSL[0]]).all(1)
     colors = {FSL[0]: FSL[1], **{text: color for _, text, color, _ in GRID_NETS}}
-    fig, axes = plt.subplots(len(RATIOS), len(maps), figsize=(svf.COL2 * 0.62, 5.6),
-                             gridspec_kw=dict(wspace=0.05, hspace=0.12))
+    t1 = anatomy(subject)
+    fig, axes = plt.subplots(len(RATIOS), len(maps), figsize=(svf.COL2, 8.2),
+                             gridspec_kw=dict(wspace=0.03, hspace=0.04))
     for r, key in enumerate(RATIOS):
         lo, hi = np.percentile(maps[FSL[0]][here, r], [2, 98])
         for c, (text, m) in enumerate(maps.items()):
-            image = np.full((16, 16), np.nan)
-            image[voxels[here, 1], voxels[here, 2]] = m[here, r]
-            ax = axes[r, c]
-            im = ax.imshow(image.T, cmap='magma', vmin=lo, vmax=hi, origin='lower')
-            ax.set_xticks([])
-            ax.set_yticks([])
-            for spine in ax.spines.values():
-                spine.set_visible(False)
+            draw_anatomy(axes[r, c], t1, voxels[here, 1:])
+            im = draw_map(axes[r, c], voxels[here, 1:], m[here, r], lo, hi)
             if r == 0:
-                ax.set_title(text.replace(' ', '\n', 1), color=colors[text], fontsize=7)
-        axes[r, 0].set_ylabel(f'{svf.label(key)} / tCr')
-        fig.colorbar(im, ax=axes[r].tolist(), fraction=0.03, pad=0.02)
-    fig.suptitle(f'Held-out sub-{subject:02d}, run {run + 1}; networks trained on '
-                 f'{svf.subjects(n)}', x=0.02, y=0.94, ha='left', fontsize=7,
-                 color=svf.REF_TEXT)
+                axes[r, c].set_title(text, color=colors[text], fontsize=8, fontweight='bold')
+        axes[r, 0].set_ylabel(f'{svf.label(key)} / tCr', fontsize=8)
+        fig.colorbar(im, ax=axes[r].tolist(), fraction=0.02, pad=0.012, extend='both')
+    fig.text(0.125, 0.085, f'Held-out subject {subject}, run {run + 1}; networks trained on '
+             f'{svf.subjects(n)}. Voxels of 10 x 10 x 15 mm, interpolated for display, over the '
+             'T1-weighted image', ha='left', va='top', color=svf.REF_TEXT)
     svf.save(fig, out, f'chbh_maps_n{n}')
+    plt.close(fig)
+
+
+def fig_atlas(grid_dir, fsl_dir, n, out, variant='spatial', fold=0, run=0):
+    """
+    Twelve single metabolites' maps (ratios to total creatine) of fold *fold*'s first held-out
+    subject in one run over its anatomy: FSL-MRS above the network trained on *n* subjects with
+    *variant*, each metabolite on FSL-MRS' range.
+    """
+    plt = svf.paper_style()
+    which = {k: EVERY[k] for k in ('NAA', 'NAAG', 'Glu', 'Gln', 'GPC', 'PCh',
+                                   'GABA', 'Asp', 'Tau', 'PE', 'Lac', 'Scyllo')}
+    text, color = next((t, c) for v, t, c, _ in GRID_NETS if v == variant)
+    voxels, net = held_out(run_path(grid_dir, variant, n, fold), which)
+    maps = {FSL: fsl_ratios(voxels, fsl_dir, which)[:, run], (text, color): net[:, run]}
+    subject = voxels[:, 0].min()
+    here = (voxels[:, 0] == subject) & np.isfinite(maps[FSL]).all(1)
+    t1 = anatomy(subject)
+    per = len(which) // 2
+    fig, axes = plt.subplots(6, per, figsize=(svf.COL2, 5.9),
+                             gridspec_kw=dict(wspace=0.03, hspace=0.05,
+                                              height_ratios=(1, 1, 0.6) * 2))
+    for k, key in enumerate(which):
+        block, c = 3 * (k // per), k % per
+        lo, hi = np.percentile(maps[FSL][here, k], [2, 98])
+        for r, (name, tone) in enumerate(maps):
+            ax = axes[block + r, c]
+            draw_anatomy(ax, t1, voxels[here, 1:])
+            im = draw_map(ax, voxels[here, 1:], maps[name, tone][here, k], lo, hi)
+            if c == 0:
+                ax.set_ylabel(name.replace(' ', '\n'), color=tone, fontsize=7.5, fontweight='bold')
+        axes[block, c].set_title(f'{svf.label(key)} / tCr', fontsize=8)
+        axes[block + 2, c].axis('off')
+        bar = fig.colorbar(im, ax=axes[block + 2, c], location='top', fraction=0.35, pad=0.0,
+                           aspect=14, extend='both', ticks=[lo, hi])
+        bar.ax.xaxis.set_ticks_position('bottom')
+        bar.ax.set_xticklabels([svf.num(lo), svf.num(hi)])
+        for tick, side in zip(bar.ax.get_xticklabels(), ('left', 'right')):
+            tick.set_ha(side)
+    fig.text(0.125, 0.1, f'Held-out subject {subject}, run {run + 1}; network trained on '
+             f'{svf.subjects(n)}. Voxels of 10 x 10 x 15 mm, interpolated for display, over the '
+             'T1-weighted image', ha='left', va='top', color=svf.REF_TEXT)
+    svf.save(fig, out, f'chbh_atlas_n{n}')
+    plt.close(fig)
+
+
+def fig_spectra(grid_dir, fsl_dir, out, fold=0, run=0, window=svs.PPM_WINDOW):
+    """The magnitude spectra of fold *fold*'s first held-out subject in one run, each in its
+    voxel over the anatomy, with FSL-MRS' tNAA / tCr map beside them."""
+    plt = svf.paper_style()
+    voxels = np.load(os.path.join(run_path(grid_dir, 'none', 1, fold), 'predictions.npz'))['voxels']
+    subject = voxels[:, 0].min()
+    voxels = voxels[voxels[:, 0] == subject]
+    fid = scan_grid(subject)[run]
+    ppm = load_basis().ppm
+    band = (ppm >= window[0]) & (ppm <= window[1])
+    spec = torch.fft.fft(fid, dim=-1).abs().numpy()[voxels[:, 1], voxels[:, 2]][:, band]
+    order = np.argsort(-ppm[band])
+    t1 = anatomy(subject)
+    fig, axes = plt.subplots(1, 2, figsize=(svf.COL2, 3.5), gridspec_kw=dict(wspace=0.04))
+    for ax in axes:
+        draw_anatomy(ax, t1, voxels[:, 1:])
+    x = np.linspace(-0.44, 0.44, band.sum())
+    for (_, i, j), row in zip(voxels, spec / spec.max()):
+        axes[0].plot(i + x, j + 0.44 - 0.86 * row[order], color='#FFD54F', lw=0.45)
+        axes[0].add_patch(plt.Rectangle((i - 0.5, j - 0.5), 1, 1, fill=False, ec='white',
+                                        lw=0.25, alpha=0.5))
+    axes[0].set_title(f'Magnitude spectra, {window[1]:g} to {window[0]:g} ppm', fontsize=7.5)
+    tnaa = fsl_ratios(voxels, fsl_dir)[:, run, 0]
+    ok = np.isfinite(tnaa)
+    im = draw_map(axes[1], voxels[ok, 1:], tnaa[ok], *np.percentile(tnaa[ok], [2, 98]))
+    axes[1].set_title('tNAA / tCr, FSL-MRS', fontsize=7.5)
+    fig.colorbar(im, ax=axes.tolist(), fraction=0.02, pad=0.012, extend='both')
+    fig.text(0.125, 0.06, f'Subject {subject}, run {run + 1}: the {len(voxels)} voxels with an '
+             'NAA peak above the noise in every run; voxels of 10 x 10 x 15 mm', ha='left',
+             va='top', color=svf.REF_TEXT)
+    svf.save(fig, out, 'chbh_spectra')
+    plt.close(fig)
+
+
+def fig_augmented(out, subject=1, run=0, voxel=(8, 8), seed=3):
+    """
+    What the grid's transforms do to a scan: the NAA peak's height in every voxel as acquired
+    and after one draw of all transforms, read by sinc and by linear interpolation, and under
+    each the spectrum of *voxel*; the noise is the spectra's standard deviation below
+    "PPM_NOISE" (median over the voxels) against the scan's.
+    """
+    from augmentrum import Augmentrum
+
+    plt = svf.paper_style()
+    scans, _ = load_scans([f'sub-{subject:02d}'])
+    ppm = load_basis().ppm
+    naa, quiet = (ppm > svs.PPM_NAA[0]) & (ppm < svs.PPM_NAA[1]), ppm < PPM_NOISE
+    shown = (ppm >= svs.PPM_WINDOW[0]) & (ppm <= svs.PPM_WINDOW[1])
+    spectra = {'As acquired': torch.fft.fft(scan_grid(subject)[run], dim=-1)}
+    for text, interpolation in (('Sinc interpolation', 'sinc'), ('Linear interpolation', 'linear')):
+        spatial = dict(SPATIAL['spatial_augmentations'], prob=1.0, interpolation=interpolation)
+        aug = Augmentrum(
+            data=scans[run:run + 1], split_indices={'train': [0]},
+            pipelines={'train': [{'spatial_augmentations': spatial}, 'tap:grid']},
+            modes={'train': 'on-the-fly'}, outputs={'train': ('data', 'grid')}, batch_size=1,
+            device='cpu', seed=seed, volatile=True)
+        spectra[text] = torch.fft.fft(to_grid(next(iter(aug.dataloader(split='train')))[0])[0],
+                                      dim=-1)
+    colors = (svf.NONE_COLOR, svf.AUGMENTRUM, FSL[1])
+    noise = {k: float(v[..., quiet].real.std(-1).median()) for k, v in spectra.items()}
+    top = float(spectra['As acquired'].abs()[..., naa].amax(-1).quantile(0.99))
+    fig, axes = plt.subplots(2, 3, figsize=(svf.COL2, 4.3),
+                             gridspec_kw=dict(wspace=0.08, hspace=0.06, height_ratios=(2.2, 1)))
+    for c, ((text, spec), color) in enumerate(zip(spectra.items(), colors)):
+        ax = axes[0, c]
+        im = ax.imshow(spec.abs()[..., naa].amax(-1).numpy().T / top, cmap='magma', vmin=0, vmax=1)
+        ax.add_patch(plt.Rectangle((voxel[0] - 0.5, voxel[1] - 0.5), 1, 1, fill=False,
+                                   ec='white', lw=0.9))
+        ax.set_title(text, color=color, fontsize=8, fontweight='bold')
+        ax.set_xticks([])
+        ax.set_yticks([])
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+        ax = axes[1, c]
+        ax.plot(ppm[shown], spec[voxel].abs().numpy()[shown] / top, color=color, lw=0.9)
+        ax.set_xlim(svs.PPM_WINDOW[1], svs.PPM_WINDOW[0])
+        ax.set_ylim(0, 1.25 * float(spectra['As acquired'][voxel].abs()[shown].max()) / top)
+        ax.set_yticks([])
+        ax.spines['left'].set_visible(False)
+        ax.set_xlabel('Chemical shift [ppm]')
+        ax.text(0.02, 0.95, f"Noise: {100 * noise[text] / noise['As acquired']:.0f} %",
+                transform=ax.transAxes, ha='left', va='top', color=color, fontsize=8)
+    fig.colorbar(im, ax=axes[0].tolist(), fraction=0.02, pad=0.012, extend='max',
+                 label='NAA peak height, relative')
+    fig.text(0.125, 0.0, f'Subject {subject}, run {run + 1}: one draw of the shift, rotation, '
+             'zoom and shear. Below: the marked voxel. Noise: the standard deviation of the '
+             f'spectra\nbelow {PPM_NOISE:g} ppm, median over the voxels, against the scan as '
+             'acquired', ha='left', va='top', color=svf.REF_TEXT)
+    svf.save(fig, out, 'chbh_transforms')
+    plt.close(fig)
+
+
+def fig_repeatability(grid_dir, fsl_dir, n, out, variant='spatial'):
+    """Run 2 against run 1 of every ratio in the held-out voxels of all folds: FSL-MRS above,
+    the network trained on *n* subjects below, each with its ICC over the three runs (mean over
+    the folds)."""
+    plt = svf.paper_style()
+    text, color = next((t, c) for v, t, c, _ in GRID_NETS if v == variant)
+    net, fsl = [], []
+    for fold in FOLDS:
+        pred = np.load(os.path.join(run_path(grid_dir, variant, n, fold), 'predictions.npz'))
+        f = fsl_ratios(pred['voxels'], fsl_dir)
+        ok = np.isfinite(f).all((1, 2))
+        net.append(pred['ratios'][ok])
+        fsl.append(f[ok])
+    fig, axes = plt.subplots(2, len(RATIOS), figsize=(svf.COL2, 3.1),
+                             gridspec_kw=dict(wspace=0.32, hspace=0.1))
+    for row, (name, c, folds_) in enumerate(((FSL[0], FSL[1], fsl),
+                                             (f'Network, {text.lower()}', color, net))):
+        for col, key in enumerate(RATIOS):
+            ax, v = axes[row, col], np.concatenate(folds_)[..., col]
+            lo, hi = np.percentile(np.concatenate(fsl + net)[..., col], [0.5, 99.5])
+            ax.plot([lo, hi], [lo, hi], color=svf.INK_LIGHT, lw=0.7, zorder=1)
+            ax.scatter(v[:, 0], v[:, 1], s=2.2, color=c, alpha=0.45, linewidths=0, zorder=2,
+                       rasterized=True)
+            icc = np.mean([scores(f)[f'icc_{key}'] for f in folds_])
+            ax.text(0.05, 0.95, f'ICC {icc:.2f}', transform=ax.transAxes, ha='left', va='top',
+                    color=c)
+            ax.set_xlim(lo, hi)
+            ax.set_ylim(lo, hi)
+            ax.set_aspect('equal')
+            ax.tick_params(labelbottom=row == 1)
+            if row == 0:
+                ax.set_title(f'{svf.label(key)} / tCr', fontsize=7.5)
+        axes[row, 0].set_ylabel(f'{name}\nrun 2', color=c)
+    fig.supxlabel('Run 1', y=0.02, fontsize=7.5)
+    fig.text(0.9, -0.02, f'Held-out voxels of all folds; network trained on {svf.subjects(n)}; '
+             'ICC over the three runs, mean over the folds', ha='right', va='top',
+             color=svf.REF_TEXT)
+    svf.save(fig, out, f'chbh_repeatability_n{n}')
+    plt.close(fig)
+
+
+def fig_agreement(grid_dir, fsl_dir, n, out):
+    """Each network trained on *n* subjects against FSL-MRS in the held-out voxels of all folds
+    and runs, ratio by ratio: Pearson's r and the mean difference as a share of FSL-MRS' mean."""
+    plt = svf.paper_style()
+    fig, axes = plt.subplots(len(GRID_NETS), len(RATIOS), figsize=(svf.COL2, 4.4),
+                             gridspec_kw=dict(wspace=0.45, hspace=0.1))
+    for row, (variant, text, color, _) in enumerate(GRID_NETS):
+        net, fsl = [], []
+        for fold in FOLDS:
+            pred = np.load(os.path.join(run_path(grid_dir, variant, n, fold), 'predictions.npz'))
+            f = fsl_ratios(pred['voxels'], fsl_dir)
+            ok = np.isfinite(f).all((1, 2))
+            net.append(pred['ratios'][ok].reshape(-1, len(RATIOS)))
+            fsl.append(f[ok].reshape(-1, len(RATIOS)))
+        net, fsl = np.concatenate(net), np.concatenate(fsl)
+        for col, key in enumerate(RATIOS):
+            ax, x, y = axes[row, col], fsl[:, col], net[:, col]
+            lo, hi = np.percentile(x, [0.5, 99.5])
+            ax.plot([lo, hi], [lo, hi], color=svf.INK_LIGHT, lw=0.7, zorder=1)
+            ax.scatter(x, y, s=1.6, color=color, alpha=0.3, linewidths=0, zorder=2,
+                       rasterized=True)
+            bias = f'{round(100 * (y - x).mean() / x.mean()):+d} %'.replace('-', '−')
+            ax.text(0.05, 0.95, f'r {svf.num(np.corrcoef(x, y)[0, 1])}\n{bias}',
+                    transform=ax.transAxes, ha='left', va='top', color=color, linespacing=1.1,
+                    bbox=dict(facecolor='white', alpha=0.75, edgecolor='none', pad=1.0))
+            ax.set_xlim(lo, hi)
+            ax.set_ylim(lo, hi)
+            ax.set_aspect('equal')
+            ax.tick_params(labelbottom=row == len(GRID_NETS) - 1)
+            if row == 0:
+                ax.set_title(f'{svf.label(key)} / tCr', fontsize=7.5)
+        axes[row, 0].set_ylabel(text.replace(' ', '\n', 1), color=color)
+    fig.supxlabel('FSL-MRS', y=0.03, fontsize=7.5)
+    fig.text(0.9, 0.0, f'Held-out voxels of all folds and runs; networks trained on '
+             f'{svf.subjects(n)}; r and the mean difference to FSL-MRS', ha='right', va='top',
+             color=svf.REF_TEXT)
+    svf.save(fig, out, f'chbh_agreement_n{n}')
+    plt.close(fig)
+
+
+def fig_metabolites(grid_dir, fsl_dir, n, out):
+    """The held-out repeatability of every metabolite's ratio to total creatine, FSL-MRS and
+    the networks trained on *n* subjects: mean +- SE over the folds, ordered by FSL-MRS'."""
+    plt = svf.paper_style()
+    icc = {}
+    for fold in FOLDS:
+        for variant, text, _, _ in GRID_NETS:
+            voxels, r = held_out(run_path(grid_dir, variant, n, fold), EVERY)
+            f = fsl_ratios(voxels, fsl_dir, EVERY)
+            ok = np.isfinite(f).all((1, 2))
+            icc.setdefault(text, []).append([scores(r[ok], EVERY)[f'icc_{k}'] for k in EVERY])
+        icc.setdefault(FSL[0], []).append([scores(f[ok], EVERY)[f'icc_{k}'] for k in EVERY])
+    order = np.argsort(np.mean(icc[FSL[0]], 0))
+    fig, ax = plt.subplots(figsize=(svf.COL1 * 1.25, 4.4))
+    rows = [(FSL[0], FSL[1], 'D')] + [(text, color, marker) for _, text, color, marker in GRID_NETS]
+    for (text, color, marker), dy in zip(rows, (0.27, 0.09, -0.09, -0.27)):
+        m, se = np.mean(icc[text], 0)[order], np.std(icc[text], 0, ddof=1)[order] / 2
+        ax.errorbar(m, np.arange(len(order)) + dy, xerr=se, fmt=marker, color=color, ms=3.4,
+                    mec='white', mew=0.4, elinewidth=0.9, label=text)
+    ax.set_yticks(range(len(order)), [svf.label(list(EVERY)[i]) for i in order])
+    for y in range(len(order)):
+        if y % 2:
+            ax.axhspan(y - 0.5, y + 0.5, color='#F2F2F2', zorder=0)
+    ax.axvline(0, color=svf.INK_LIGHT, lw=0.7, zorder=1)
+    ax.set_ylim(-0.5, len(order) - 0.5)
+    ax.set_xlabel('Repeatability of the ratio to tCr, ICC')
+    svf.grid(ax, 'x')
+    ax.legend(loc='lower left', ncol=2, bbox_to_anchor=(-0.02, 1.0), handletextpad=0.2,
+              columnspacing=1.0)
+    ax.text(1.0, -0.115, f'Networks trained on {svf.subjects(n)}; mean ± standard error over '
+            'the folds', transform=ax.transAxes, ha='right', va='top', color=svf.REF_TEXT)
+    svf.save(fig, out, f'chbh_metabolites_n{n}')
     plt.close(fig)
 
 
@@ -826,6 +1151,12 @@ def figures(args):
     fig_ratios(runs, fsl, args.out)
     for n in (1, 6):
         fig_maps(args.grid, args.fsl_dir, n, args.out)
+    fig_atlas(args.grid, args.fsl_dir, 6, args.out)
+    fig_spectra(args.grid, args.fsl_dir, args.out)
+    fig_augmented(args.out)
+    fig_repeatability(args.grid, args.fsl_dir, 6, args.out)
+    fig_agreement(args.grid, args.fsl_dir, 6, args.out)
+    fig_metabolites(args.grid, args.fsl_dir, 6, args.out)
 
 
 #**********#
