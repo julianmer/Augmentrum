@@ -467,10 +467,10 @@ NONE_COLOR = '#4D4D4D'
 #: (condition, label, colour, marker): the networks of the figures that hold only a few (fits,
 #: estimated against true, in vivo, SNR); every stage-B condition is at its picked strength
 #: (the old 'all', never picked, is left out)
-PAPER_NETS = (('none', 'No augmentation', NONE_COLOR, 'o'),
-              ('average_sampling-min1', 'Transients', BEST_SINGLE_COLOR, 's'))
+COILS_TRANSIENTS = ('sampling-best', 'Coils + transients', BEST_SINGLE_COLOR, 's')
+PAPER_NETS = (('none', 'No augmentation', NONE_COLOR, 'o'), COILS_TRANSIENTS)
 ALL_BEST = ('all-full', 'All augmentations', AUGMENTRUM, 'o')
-FEATURED = 'average_sampling-min1'            # the network whose errors pick the example fits
+FEATURED = COILS_TRANSIENTS[0]                # the network whose errors pick the example fits
 #: the main paper's conditions (the user's selection, 2026-09-30), grouped by what they model,
 #: each with its label, colour and marker: one cool hue per group (the tools are warm), darker
 #: for the better on the selection set
@@ -810,13 +810,15 @@ def paper_fits(R, n, name, percentiles=(10, 50, 90)):
         if r == len(picks) - 1:
             ax.set_xlabel('Chemical shift [ppm]')
             ax2.set_xlabel('Concentration [MOSAE scale]')
-    handles = ([Line2D([], [], color='black', lw=1.0, label='Data; truth |')]
-               + [Line2D([], [], color=color, lw=1.4, label=f'{text}, {subjects(n)}')
-                  for _, text, color in nets]
-               + [Line2D([], [], color=INK, lw=1.0, ls=DASH, label='Fitted baseline'),
-                  Line2D([], [], color=INK, lw=0.8, label='Residuals, offset (top)')])
-    fig.legend(handles=handles, loc='upper center', ncol=3, bbox_to_anchor=(0.5, 1.0),
-               frameon=False, handlelength=1.8, columnspacing=1.2)
+    handles = ([Line2D([], [], color='black', lw=1.0, label='Data'),
+                Line2D([], [], color=INK, lw=0.8, label='Residuals, offset (top)')]
+               + [h for _, text, color in nets
+                  for h in (Line2D([], [], color=color, lw=1.4, label=f'{text}, {subjects(n)}'),
+                            Line2D([], [], color=color, lw=1.0, ls=DASH, label='Its baseline'))]
+               + [Line2D([], [], color='black', ls='', marker='|', ms=7, mew=1.5, label='Truth'),
+                  Line2D([], [], color=INK, ls='', marker='o', ms=3.6, label='Estimate')])
+    fig.legend(handles=handles, loc='upper center', ncol=4, bbox_to_anchor=(0.5, 1.0),
+               frameon=False, handlelength=1.8, columnspacing=1.6)
     fig.tight_layout(rect=(0, 0, 1, 0.93), h_pad=1.4, w_pad=1.2)
     save(fig, R.args.out, name)
     plt.close(fig)
@@ -1019,8 +1021,7 @@ def paper_augmentations(R, name, stem='sub-01_acq-01_vapor7_metab_PFL', draws=6)
         for k in range(draws):
             ax.plot(ppm, spectrum(cond, 100 + k), color=color, lw=0.6, alpha=0.8, zorder=2)
         ax.set_title(text, color=color, fontweight='bold', fontsize=7.5, loc='left', pad=2)
-        strength = SHORT[cond].rsplit('(', 1)[-1].rstrip(')') if '(' in SHORT[cond] else SHORT[cond]
-        ax.set_title(strength, color=color, fontsize=7, loc='right', pad=2)
+        ax.set_title(strength(cond), color=color, fontsize=7, loc='right', pad=2)
         ax.set_yticks([])
         ax.spines['left'].set_visible(False)
     for ax in axes.ravel()[len(panels):]:
@@ -1037,110 +1038,191 @@ def paper_augmentations(R, name, stem='sub-01_acq-01_vapor7_metab_PFL', draws=6)
     plt.close(fig)
 
 
-#: the augmentations of 'All' that the main paper's groups do not hold, in the artefacts' hue
-DEMO_MORE = (('artificial_peaks-voigt-phase-x4', 'Artificial peaks'),
-             ('residual_water-turco-x2', 'Residual water'),
-             ('macromolecules-measured-x2', 'Macromolecules'))
-#: a pinned strength as a panel reads it; amplitudes are shares of the spectrum's maximum
-DEMO_VALUES = {'lb_hz': '{:.1f} Hz Lorentzian', 'gb_hz': '{:.1f} Hz Gaussian',
-               'shift_hz': '{:.1f} Hz', 'zero_order_deg': '{:.0f}° zero order',
-               'first_order_deg': '{:.0f}° first order', 'strength': 'strength {:.1f}',
-               'mm_scale': 'amplitude {:.2f}', 'amplitude_scale': 'amplitude {:.2f}',
-               'baseline_frac': 'amplitude {:.2f}', 'amp': 'amplitude {:.2f}',
-               'snr': 'SNR {:.0f}', 'n_coils': '{:.0f} of 32', 'n_averages': '{:.0f} of 32'}
+def _fixed(where, module, key, **more):
+    """A gallery row's builder: the module with *key* fixed at a value, in 'samplers' (on the raw
+    acquisition) or 'modules' (on the processed spectrum)."""
+    return where, lambda v: [{module: dict(more, **{key: [v, v]})}]
 
 
-def pinned(entry, f):
+def _echo(mode, **more):
+    return 'modules', lambda a: [{'spurious_echoes': {'mode': mode, 'echoes': [dict(
+        more, amp=[a, a], phase_deg=[0.0, 360.0])]}}]
+
+
+def _peaks(**more):
+    return 'modules', lambda a: [{'artificial_peaks': {'peaks': [dict(
+        more, ppm=[0.5, 4.2], amp=[a, a], lb_hz=[5.0, 20.0]) for _ in range(3)]}}]
+
+
+#: the gallery: (key, colour, ppm range, rows); a row is (label, (where, build), its three
+#: strengths weak to strong, their text, imaginary part drawn too). Strengths are chosen to show
+#: what a module does and are printed in the panels; the ablation's ranges are in svs_ablation.py
+GALLERY = (
+    ('sampling', '#00665E', (0.5, 4.2), (
+        ('Transients', _fixed('samplers', 'average_sampling', 'n_averages', per_sample=True),
+         (16, 4, 1), '{} of 32', False),
+        ('Transients,\nconsecutive', _fixed('samplers', 'average_sampling', 'n_averages',
+                                             per_sample=True, scheme='consecutive'),
+         (16, 4, 1), '{} of 32', False),
+        ('Coils', _fixed('samplers', 'coil_sampling', 'n_coils', per_sample=True),
+         (16, 4, 1), '{} of 32', False),
+        ('Noise', _fixed('modules', 'noise', 'snr'), (60.0, 30.0, 15.0), 'SNR {:.0f}', False),
+        ('Noise on the\nraw coils', _fixed('samplers', 'noise', 'snr', covariance='data'),
+         (14.0, 7.0, 3.4), 'SNR {:g} per coil', False),
+        ('Amplitude\nscaling', ('modules', lambda a: [{'amplitude_scaling': {'scale_factor': a}}]),
+         (0.85, 1.2, 1.6), '× {:g}', False),
+        ('Transient synthesis,\ndrift', _fixed('modules', 'transient_synthesis',
+                                               'drift_hz_per_min'),
+         (0.3, 3.0, 10.0), '32 transients, {:g} Hz/min', False),
+        ('Transient synthesis,\nmotion events', _fixed('modules', 'transient_synthesis',
+                                                       'events_per_min'),
+         (0.5, 2.0, 6.0), '32 transients, {:g} events/min', False))),
+    ('lineshape', '#332288', (0.5, 4.2), (
+        ('Frequency\nshift', _fixed('modules', 'frequency_shift', 'shift_hz'),
+         (2.0, 6.0, 12.0), '{:g} Hz', True),
+        ('Zero-order\nphase', _fixed('modules', 'phase_shift', 'zero_order_deg'),
+         (10.0, 35.0, 75.0), '{:g}°', True),
+        ('First-order\nphase', _fixed('modules', 'phase_shift', 'first_order_deg'),
+         (60.0, 180.0, 360.0), '{:g}°', True),
+        ('Eddy\ncurrents', _fixed('modules', 'eddy_current', 'strength', mode='synthetic'),
+         (2.0, 4.0, 8.0), 'strength {:g}', True),
+        ('Lorentzian\nbroadening', _fixed('modules', 'line_broadening', 'lb_hz',
+                                          mode='lorentzian'), (2.0, 6.0, 12.0), '{:g} Hz', False),
+        ('Gaussian\nbroadening', _fixed('modules', 'line_broadening', 'gb_hz', mode='gaussian'),
+         (2.0, 6.0, 12.0), '{:g} Hz', False),
+        ('Lineshape\nkernel', _fixed('modules', 'line_broadening', 'kernel_spread_hz',
+                                     mode='voigt', lb_hz=0.0, gb_hz=0.0, kernel='random'),
+         (1.0, 2.0, 4.0), 'spread {:g} Hz', False),
+        ('Line\nnarrowing', _fixed('modules', 'line_broadening', 'lb_hz', mode='lorentzian',
+                                   narrow_cap_s=0.2), (-0.25, -0.5, -0.78), '{:g} Hz', False),
+        ('Truncation', ('modules', lambda k: [{'apodization': {'mode': 'truncate',
+                                                               'frac_pts': [k, k]}},
+                                              {'zero_fill': {'target_pts': S.POINTS}}]),
+         (0.5, 0.25, 0.1), '{:.0%} of the FID', False))),
+    ('background', '#0077BB', (0.2, 5.4), (
+        ('B-spline\nbaseline', _fixed('modules', 'baseline', 'baseline_frac', mode='bspline',
+                                      phase_deg=[-180.0, 180.0]),
+         (0.05, 0.1, 0.2), 'amplitude {:g}', True),
+        ('Polynomial\nbaseline', _fixed('modules', 'baseline', 'baseline_frac',
+                                        mode='polynomial', phase_deg=[-180.0, 180.0]),
+         (0.05, 0.1, 0.2), 'amplitude {:g}', True),
+        ('Random-walk\nbaseline', _fixed('modules', 'baseline', 'baseline_frac',
+                                         mode='random_walk', phase_deg=[-180.0, 180.0]),
+         (0.05, 0.1, 0.2), 'amplitude {:g}', True),
+        ('Macromolecules,\nmeasured', _fixed('modules', 'macromolecules', 'mm_scale',
+                                             mm_source='measured'),
+         (0.1, 0.2, 0.4), 'amplitude {:g}', False),
+        ('Macromolecules,\nsemi-parametric', _fixed('modules', 'macromolecules', 'mm_scale',
+                                                    mm_source='semi_parametrized'),
+         (0.1, 0.2, 0.4), 'amplitude {:g}', False),
+        ('Macromolecules,\nparametric', _fixed('modules', 'macromolecules', 'mm_scale',
+                                               mm_source='parametrized'),
+         (0.1, 0.2, 0.4), 'amplitude {:g}', False),
+        ('Residual water,\nTurco', _fixed('modules', 'residual_water', 'amplitude_scale',
+                                          model='turco', phase_deg=0.0),
+         (0.2, 0.5, 1.0), 'amplitude {:g}', True),
+        ('Residual water,\nthree lobes', _fixed('modules', 'residual_water', 'amplitude_scale',
+                                                model='lobes', phase_deg=0.0),
+         (0.2, 0.5, 1.0), 'amplitude {:g}', True))),
+    ('artefacts', '#0077BB', (0.2, 5.4), (
+        ('Spurious\necho', _echo('echo', t_echo_frac=[0.1, 0.9], T2=[0.01, 0.05],
+                                 ppm=[0.0, 8.0]), (0.03, 0.1, 0.2), 'amplitude {:g}', True),
+        ('Delayed\nreplica', _echo('replica', delay_s=[0.02, 0.3], decay_hz=[2.0, 10.0]),
+         (0.05, 0.1, 0.2), 'amplitude {:g}', True),
+        ('Hybrid\necho', _echo('hybrid', delay_s=[0.005, 0.03], t_echo_frac=[0.02, 0.1],
+                               T2=[0.02, 0.05]), (0.1, 0.3, 0.6), 'amplitude {:g}', True),
+        ('Artificial peaks,\nLorentzian', _peaks(gb_hz=0.0, phase_deg=0.0),
+         (0.05, 0.1, 0.2), 'amplitude {:g}', False),
+        ('Artificial peaks,\nVoigt + phase', _peaks(gb_hz=[0.0, 10.0],
+                                                    phase_deg=[-180.0, 180.0]),
+         (0.05, 0.1, 0.2), 'amplitude {:g}', True))))
+
+
+def paper_gallery(R, name, stem='sub-01_acq-01_vapor7_metab_PFL'):
     """
-    A pipeline entry at *f* of its strength and there at its strong end (the largest broadening,
-    shift or amplitude, the lowest SNR, the fewest coils or transients; everything else is still
-    drawn), with those values as text.
-    """
-    (module, kwargs), = S.weaker(entry, f).items()
-    keys = (('snr',) if module == 'noise' else ('n_coils', 'n_averages')
-            if module in S.SAMPLERS else S.STRENGTHS[module])
-    strong = 0 if module == 'noise' or module in S.SAMPLERS else 1
-    values = []
-    for part in [kwargs] + kwargs.get('peaks', []) + kwargs.get('echoes', []):
-        for key in keys:
-            if isinstance(part.get(key), list):
-                part[key] = [part[key][strong]] * 2
-                values.append(DEMO_VALUES[key].format(part[key][0]))
-    return {module: kwargs}, '\n'.join(values)
-
-
-def paper_modules(R, name, stem='sub-01_acq-01_vapor7_metab_PFL', levels=(1 / 3, 2 / 3, 1.0)):
-    """
-    Every augmentation of 'All' at a third, two thirds and the whole of its strength (the grid's
-    three 'All' conditions), on one in-vivo scan: the scan as processed without augmentation
-    (grey, thick) and one augmented version with the strength pinned at its range's strong end
-    and the same draw of everything else in the three columns. Real part over the network's
-    window, each spectrum over its own maximum magnitude, as the network normalises its input.
+    What every augmentation does, weak to strong, on one in-vivo scan: a figure per group of
+    "GALLERY" (<name>_<key>), a row per augmentation, the scan as processed without augmentation
+    (grey, thick) and augmented with the strength fixed at the printed value, the same draw of
+    everything else in the three columns. Each goes through the training pipeline itself; all
+    modules are on the unaugmented scan's scale (its largest magnitude in the network's window),
+    the draws of coils and transients each on their own, as the network normalises its input.
+    Transient synthesis (not in the ablation) makes a train of transients of the processed scan:
+    every transient of it is drawn.
     """
     import torch
     plt = paper_style()
     data, water, names, _ = S.load_scans([stem.split('_')[0]])
     i = list(names).index(stem)
-    first, last = S.load_basis(S.BASIS_DIR).window()
-    ppm = S.load_basis(S.BASIS_DIR).ppm[first:last]
-
-    def spectrum(cond, seed):
-        fid = S.process_scans(data[i:i + 1], water[i:i + 1], S.pipeline_spec(cond), 'cpu',
-                              seed=seed).numpy()[0]
-        spec = np.fft.fft(fid)[first:last]
-        return spec.real / np.abs(spec).max()
+    basis = S.load_basis(S.BASIS_DIR)
+    first, last = basis.window()
     torch.set_num_threads(8)
-    ref = spectrum('none', 0)
-    rows = [(c, text, members[0][2]) for _, members in MAIN_GROUPS for c, text, _, _ in members]
-    rows += [(c, text, MAIN_GROUPS[-1][1][0][2]) for c, text in DEMO_MORE]
-    fig, axes = plt.subplots(len(rows), len(levels), figsize=(COL2, 0.62 * len(rows) + 0.5),
-                             sharex=True, gridspec_kw=dict(wspace=0.04, hspace=0.12))
-    for r, (cond, text, color) in enumerate(rows):
-        with open(os.path.join(R.args.exp, 'specs', f'{cond}.json')) as f:
-            spec = json.load(f)
-        for c, f in enumerate(levels):
-            entries = [pinned(e, f) for e in spec.get('samplers', []) + spec.get('modules', [])]
-            kind = 'samplers' if spec.get('samplers') else 'modules'
-            S.register_augment({'name': f'{cond}-pinned{c}', kind: [e for e, _ in entries]})
-            ax = axes[r, c]
-            ax.plot(ppm, ref, color=REF, lw=2.0, zorder=1)
-            ax.plot(ppm, spectrum(f'{cond}-pinned{c}', 100), color=color, lw=0.7, zorder=2)
-            lo, hi = ax.get_ylim()
-            ax.set_ylim(lo, hi + 0.35 * (hi - lo))                # room for the values
-            ax.text(0.99, 0.97, entries[0][1], transform=ax.transAxes, ha='right', va='top',
-                    fontsize=6, color=color, zorder=3,
-                    bbox=dict(facecolor='white', edgecolor='none', alpha=0.75, pad=0.6))
-            ax.set_yticks([])
-            ax.spines['left'].set_visible(False)
-        axes[r, 0].set_ylabel(text.replace(' ', '\n', 1), color=color, fontweight='bold',
-                              rotation=0, ha='right', va='center', labelpad=4)
-    for ax, text in zip(axes[0], ('A third', 'Two thirds', 'Full strength')):
-        ax.set_title(text, fontsize=7.5, pad=3)
-    axes[0, 0].set_xlim(S.PPM_WINDOW[1], S.PPM_WINDOW[0])
-    for ax in axes[-1]:
-        ax.set_xlabel('Chemical shift [ppm]')
-    axes[0, 1].legend(handles=[plt.Line2D([], [], color=REF, lw=2.0, label='No augmentation'),
-                               plt.Line2D([], [], color=INK, lw=0.7,
-                                          label="Augmented (colour of the augmentation's group)")],
-                      loc='lower center', ncol=2, bbox_to_anchor=(0.5, 1.3))
-    save(fig, R.args.out, name)
-    plt.close(fig)
+
+    def spectrum(cond):
+        fid = S.process_scans(data[i:i + 1], water[i:i + 1], S.pipeline_spec(cond), 'cpu',
+                              seed=100).numpy()[0]
+        return np.fft.fft(fid.reshape(S.POINTS, -1), axis=0)
+    ref = spectrum('none')
+    scale = np.abs(ref[first:last]).max()
+    for key, color, (lo, hi), rows in GALLERY:
+        shown = np.where((basis.ppm >= lo) & (basis.ppm <= hi))[0]
+        shown = shown[np.argsort(basis.ppm[shown])]
+        ppm = basis.ppm[shown]
+        fig, axes = plt.subplots(len(rows), 3, figsize=(COL2, 0.78 * len(rows) + 0.75),
+                                 sharex=True, sharey='row',
+                                 gridspec_kw=dict(wspace=0.04, hspace=0.14))
+        for r, (text, (where, build), values, fmt, imag) in enumerate(rows):
+            for c, value in enumerate(values):
+                cond = S.register_augment({'name': f'gallery-{key}-{r}-{c}', where: build(value)})
+                spec = spectrum(cond)
+                spec = spec[shown] / (np.abs(spec[first:last]).max() if where == 'samplers'
+                                      else scale)
+                ax = axes[r, c]
+                ax.plot(ppm, ref[shown].real / scale, color=REF, lw=1.9, zorder=1)
+                if imag:
+                    ax.plot(ppm, spec.imag, color=color, lw=0.5, ls=DASH, alpha=0.55, zorder=2)
+                ax.plot(ppm, spec.real, color=color, lw=0.75 if spec.shape[1] == 1 else 0.3,
+                        zorder=3)
+                ax.text(0.985, 0.95, fmt.format(value), transform=ax.transAxes, ha='right',
+                        va='top', fontsize=6.5, color=color, zorder=4,
+                        bbox=dict(facecolor='white', edgecolor='none', alpha=0.8, pad=0.5))
+                ax.set_yticks([])
+                ax.spines['left'].set_visible(False)
+            ymin, ymax = axes[r, 0].get_ylim()
+            axes[r, 0].set_ylim(max(ymin, -0.75), min(ymax, 1.6) + 0.3 * (min(ymax, 1.6) - ymin))
+            axes[r, 0].set_ylabel(text, color=color, fontweight='bold', rotation=0, ha='right',
+                                  va='center', labelpad=4)
+        for ax, text in zip(axes[0], ('Weak', 'Medium', 'Strong')):
+            ax.set_title(text, fontsize=7.5, pad=3)
+        axes[0, 0].set_xlim(hi, lo)
+        axes[0, 0].set_xticks(range(int(np.ceil(lo)), int(hi) + 1))
+        for ax in axes[-1]:
+            ax.set_xlabel('Chemical shift [ppm]')
+        handles = [plt.Line2D([], [], color=REF, lw=1.9, label='Scan as processed, real part'),
+                   plt.Line2D([], [], color=color, lw=0.9, label='Augmented, real part')]
+        if any(row[-1] for row in rows):
+            handles.append(plt.Line2D([], [], color=color, lw=0.6, ls=DASH, alpha=0.55,
+                                      label='Augmented, imaginary part'))
+        box = axes[0, 1].get_position()
+        fig.legend(handles=handles, loc='lower center', ncol=3, handlelength=1.8,
+                   columnspacing=1.6, bbox_to_anchor=(0.5 * (box.x0 + box.x1),
+                                                      box.y1 + 0.3 / fig.get_figheight()))
+        save(fig, R.args.out, f'{name}_{key}')
+        plt.close(fig)
 
 
-def paper_tsne(R, name, draws=4, perplexity=30):
+#: the voxel positions of the in-vivo scans: (code in the scan's name, label, marker)
+REGIONS = (('PFL', 'Prefrontal cortex', 'o'), ('PAR', 'Posterior frontal lobe', 's'),
+           ('OCC', 'Occipital lobe', '^'))
+
+
+def scan_draws(R, conds, draws):
     """
-    Where the augmented spectra lie among the in-vivo scans: one t-SNE embedding of every scan as
-    processed without augmentation and of *draws* augmented versions of it under each main-paper
-    condition and under all augmentations, each drawn through the training pipeline itself. The
-    features are the network's input (real and imaginary part over its window, each spectrum over
-    its own maximum magnitude), reduced to the principal components that hold 95 % of the
-    variance. A panel per condition: its draws in its colour over every other point (light grey),
-    the in-vivo scans on top, open, with a marker per brain region.
+    The network's input (real and imaginary part over its window, each spectrum over its own
+    maximum magnitude) of every in-vivo scan as processed without augmentation and of *draws*
+    augmented versions under each of *conds*, each drawn through the training pipeline itself:
+    (scan names, (N, F) array, {condition: (draws, N, F) array}).
     """
     import torch
-    from sklearn.decomposition import PCA
-    from sklearn.manifold import TSNE
-    plt = paper_style()
     data, water, names, _ = S.load_scans()
     first, last = S.load_basis(S.BASIS_DIR).window()
 
@@ -1150,46 +1232,321 @@ def paper_tsne(R, name, draws=4, perplexity=30):
         spec = spec / np.abs(spec).max(1, keepdims=True)
         return np.concatenate([spec.real, spec.imag], 1)
     torch.set_num_threads(8)
-    panels = [x for _, m in MAIN_GROUPS for x in m] + [ALL_BEST]
-    blocks = [spectra('none', 0)]
-    for cond, *_ in panels:
+    out = {}
+    for cond in conds:
         S.register_augment(os.path.join(R.args.exp, 'specs', f'{cond}.json'))
-        blocks += [spectra(cond, 100 + k) for k in range(draws)]
-    xy = TSNE(perplexity=perplexity, init='pca', random_state=0).fit_transform(
-        PCA(0.95).fit_transform(np.concatenate(blocks)))
-    n = len(names)
-    regions = (('PFL', 'Prefrontal cortex', 'o'), ('PAR', 'Posterior frontal lobe', 's'),
-               ('OCC', 'Occipital lobe', '^'))
-    cols = 5
+        out[cond] = np.stack([spectra(cond, 100 + k) for k in range(draws)])
+    return list(names), spectra('none', 0), out
+
+
+def embed(features, perplexity=30):
+    """t-SNE of the principal components that hold 95 % of the variance."""
+    from sklearn.decomposition import PCA
+    from sklearn.manifold import TSNE
+    return TSNE(perplexity=perplexity, init='pca', random_state=0).fit_transform(
+        PCA(0.95).fit_transform(features))
+
+
+def scan_markers(ax, xy, names, size=8, lw=0.5, **kw):
+    """The in-vivo scans, open, a marker per voxel position."""
+    for code, _, marker in REGIONS:
+        where = [i for i, scan in enumerate(names) if scan.endswith(code)]
+        ax.scatter(*xy[where].T, s=size, marker=marker, facecolor='white', edgecolor=INK,
+                   linewidths=lw, **kw)
+
+
+def bare(ax):
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for side in ax.spines.values():
+        side.set_visible(False)
+
+
+def strength(cond):
+    """A condition's strength as SHORT words it: the bracket, or the whole label."""
+    return SHORT[cond].rsplit('(', 1)[-1].rstrip(')') if '(' in SHORT[cond] else SHORT[cond]
+
+
+def paper_tsne_coverage(R, name, cond=COILS_TRANSIENTS, draws=16, perplexity=30,
+                        examples=('sub-03_acq-01_vapor7_metab_PFL',
+                                  'sub-06_acq-11_vapor7_metab_PAR',
+                                  'sub-09_acq-06_vapor7_metab_OCC')):
+    """
+    The augmented spectra among the in-vivo scans: one t-SNE embedding of every scan as processed
+    without augmentation and of *draws* versions of it with coils and transients drawn anew, each
+    draw tied to its scan by a thin line; beside it three scans (numbered in the embedding) with
+    their draws as spectra, real part over the network's window.
+    """
+    from matplotlib import patheffects
+    plt = paper_style()
+    cond, text, color, _ = cond
+    names, scans, aug = scan_draws(R, [cond], draws)
+    aug = aug[cond]
+    n, half = len(names), scans.shape[1] // 2
+    xy = embed(np.concatenate([scans, aug.reshape(-1, aug.shape[-1])]), perplexity)
+    own = xy[n:].reshape(draws, n, 2)
+    ppm = S.load_basis(S.BASIS_DIR).ppm[slice(*S.load_basis(S.BASIS_DIR).window())]
+    fig = plt.figure(figsize=(COL2, 3.75))
+    grid_ = fig.add_gridspec(len(examples), 2, width_ratios=(1.25, 1), wspace=0.06, hspace=0.12,
+                             left=0.0, right=1.0, bottom=0.1, top=0.88)
+    ax = fig.add_subplot(grid_[:, 0])
+    ax.scatter(*xy[n:].T, s=4, color=color, linewidths=0, alpha=0.45, rasterized=True, zorder=2)
+    scan_markers(ax, xy, names, size=15, lw=0.7, zorder=3)
+    ax.set_aspect('equal', adjustable='datalim')
+    bare(ax)
+    for row, scan in enumerate(examples):
+        i = names.index(scan)
+        for k in range(draws):
+            ax.plot([xy[i, 0], own[k, i, 0]], [xy[i, 1], own[k, i, 1]], color=AUGMENTRUM,
+                    lw=0.5, alpha=0.6, zorder=4)
+        ax.scatter(*own[:, i].T, s=9, color=AUGMENTRUM, linewidths=0, zorder=4)
+        ax.scatter(*xy[i], s=34, marker=dict((c, m) for c, _, m in REGIONS)[scan[-3:]],
+                   facecolor='white', edgecolor=AUGMENTRUM, linewidths=1.3, zorder=5)
+        ax.annotate(str(row + 1), xy[i], xytext=(5, 5), textcoords='offset points',
+                    fontsize=8, fontweight='bold', color=AUGMENTRUM, zorder=6,
+                    path_effects=[patheffects.withStroke(linewidth=2, foreground='white')])
+        sx = fig.add_subplot(grid_[row, 1])
+        for k in range(draws):
+            sx.plot(ppm, aug[k, i, :half], color=AUGMENTRUM, lw=0.45, alpha=0.55, zorder=2)
+        sx.plot(ppm, scans[i, :half], color=INK, lw=1.0, zorder=3)
+        sx.set_xlim(S.PPM_WINDOW[1], S.PPM_WINDOW[0])
+        sx.set_yticks([])
+        sx.spines['left'].set_visible(False)
+        sx.text(0.01, 0.92, f"{row + 1}   {dict((c, t) for c, t, _ in REGIONS)[scan[-3:]]}",
+                transform=sx.transAxes, ha='left', va='top', color=AUGMENTRUM, fontweight='bold')
+        if row < len(examples) - 1:
+            sx.tick_params(labelbottom=False)
+    sx.set_xlabel('Chemical shift [ppm]')
+    fig.legend(handles=[plt.Line2D([], [], ls='', marker=marker, ms=4, mfc='white', mec=INK,
+                                   mew=0.7, label=f'In vivo, {t.lower()}')
+                        for _, t, marker in REGIONS],
+               loc='lower left', ncol=3, bbox_to_anchor=(0.0, 0.945), handletextpad=0.2,
+               columnspacing=1.0)
+    fig.legend(handles=[plt.Line2D([], [], ls='', marker='o', ms=2.6, color=color, mew=0,
+                                   label=f'{text} drawn anew (1–32 of 32 each), {draws} per scan'),
+                        plt.Line2D([], [], ls='-', lw=0.6, marker='o', ms=3, color=AUGMENTRUM,
+                                   mew=0, label='The draws of scans 1–3')],
+               loc='lower left', ncol=2, bbox_to_anchor=(0.0, 0.895), handletextpad=0.3,
+               columnspacing=1.0)
+    fig.text(1.0, 0.895, 'Scan (dark) and its draws', ha='right', va='bottom', color=REF_TEXT)
+    save(fig, R.args.out, name)
+    plt.close(fig)
+
+
+def tsne_panels(panels, names, draw, note, out, name, cols=5):
+    """A panel per condition of *panels* (condition, label, colour, marker): draw(ax, k) puts its
+    points, the legend names the scans' markers and *note*."""
+    plt = paper_style()
     rows = -(-len(panels) // cols)
-    fig, axes = plt.subplots(rows, cols, figsize=(COL2, 1.42 * rows + 0.4), sharex=True,
-                             sharey=True)
-    for k, (ax, (_, text, color, _)) in enumerate(zip(axes.ravel(), panels)):
-        own = slice(n * (1 + k * draws), n * (1 + (k + 1) * draws))
-        ax.scatter(*xy[n:].T, s=1.2, color='#DDDDDD', linewidths=0, rasterized=True, zorder=1)
-        ax.scatter(*xy[own].T, s=3.5, color=color, linewidths=0, alpha=0.8, rasterized=True,
-                   zorder=2)
-        for code, _, marker in regions:
-            where = [i for i, scan in enumerate(names) if scan.endswith(code)]
-            ax.scatter(*xy[where].T, s=8, marker=marker, facecolor='none', edgecolor=INK,
-                       linewidths=0.5, zorder=3)
-        ax.set_title(text, color=color, fontweight='bold', fontsize=7.5, pad=2)
-        ax.set_xticks([])
-        ax.set_yticks([])
-        ax.set_aspect('equal', adjustable='box')
-        for side in ax.spines.values():
-            side.set_visible(False)
+    fig, axes = plt.subplots(rows, cols, figsize=(COL2, 1.42 * rows + 0.5), squeeze=False)
+    for k, (ax, (cond, text, color, _)) in enumerate(zip(axes.ravel(), panels)):
+        draw(ax, k)
+        ax.set_title(f'{text}\n', color=color, fontweight='bold', fontsize=7.5, pad=0)
+        ax.text(0.5, 1.02, strength(cond) if cond in SHORT else '', transform=ax.transAxes,
+                ha='center', va='bottom', color=color, fontsize=6.5)
+        ax.set_aspect('equal', adjustable='datalim')
+        bare(ax)
     for ax in axes.ravel()[len(panels):]:
         ax.axis('off')
-    handles = [plt.Line2D([], [], ls='', marker=marker, ms=3.2, mfc='none', mec=INK, mew=0.5,
-                          label=f'In vivo, {text}') for _, text, marker in regions]
-    handles.append(plt.Line2D([], [], ls='', marker='o', ms=2.6, color=INK, mew=0,
-                              label=f'{draws} augmented draws per scan (colour of the condition)'))
-    handles.append(plt.Line2D([], [], ls='', marker='o', ms=2.0, color='#DDDDDD', mew=0,
-                              label="The other conditions' draws"))
-    fig.legend(handles=handles, loc='upper center', ncol=3, bbox_to_anchor=(0.5, 1.0),
-               handletextpad=0.2, columnspacing=1.2)
-    fig.tight_layout(rect=(0, 0, 1, 0.9), h_pad=2.0, w_pad=0.4)
+    fig.legend(handles=[plt.Line2D([], [], ls='', marker=marker, ms=3.4, mfc='white', mec=INK,
+                                   mew=0.5, label=f'In vivo, {t.lower()}')
+                        for _, t, marker in REGIONS],
+               loc='upper center', ncol=3, bbox_to_anchor=(0.5, 1.0), handletextpad=0.2,
+               columnspacing=1.2)
+    fig.legend(handles=[plt.Line2D([], [], ls='', marker='o', ms=2.6 if c is None else 2.0,
+                                   color=c or INK, mew=0, label=t) for t, c in note],
+               loc='upper center', ncol=len(note), handletextpad=0.2, columnspacing=1.2,
+               bbox_to_anchor=(0.5, 1.0 - 0.17 / fig.get_figheight()))
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.4 / fig.get_figheight()), h_pad=1.2, w_pad=0.4)
+    save(fig, out, name)
+    plt.close(fig)
+
+
+def paper_tsne(R, name, draws=4, perplexity=30):
+    """
+    Where the augmented spectra lie among the in-vivo scans, at the ablation's strengths: one
+    t-SNE embedding of every scan as processed without augmentation and of *draws* augmented
+    versions of it under each main-paper condition and under all augmentations (<name>), and an
+    embedding per condition of the scans and its own draws alone (<name>_each). A panel per
+    condition: its draws in its colour, the in-vivo scans on top, open, a marker per voxel
+    position; in the joint embedding every other condition's draws in light grey.
+    """
+    panels = [x for _, m in MAIN_GROUPS for x in m] + [ALL_BEST]
+    names, scans, aug = scan_draws(R, [c for c, *_ in panels], draws)
+    n = len(names)
+    flat = {c: a.reshape(-1, a.shape[-1]) for c, a in aug.items()}
+    xy = embed(np.concatenate([scans] + [flat[c] for c, *_ in panels]), perplexity)
+
+    def joint(ax, k):
+        own = slice(n * (1 + k * draws), n * (1 + (k + 1) * draws))
+        ax.scatter(*xy[n:].T, s=1.2, color='#DDDDDD', linewidths=0, rasterized=True, zorder=1)
+        ax.scatter(*xy[own].T, s=3.5, color=panels[k][2], linewidths=0, alpha=0.8,
+                   rasterized=True, zorder=2)
+        scan_markers(ax, xy, names, zorder=3)
+
+    def each(ax, k):
+        own = embed(np.concatenate([scans, flat[panels[k][0]]]), perplexity)
+        ax.scatter(*own[n:].T, s=3.5, color=panels[k][2], linewidths=0, alpha=0.8,
+                   rasterized=True, zorder=2)
+        scan_markers(ax, own, names, zorder=3)
+    note = f'{draws} augmented draws per scan'
+    tsne_panels(panels, names, joint, [(note, None), ("The other panels' draws", '#DDDDDD')],
+                R.args.out, name)
+    tsne_panels(panels, names, each, [(note, None)], R.args.out, f'{name}_each')
+
+
+def paper_pipeline(R, name, stem='sub-01_acq-01_vapor7_metab_PFL', kept=((32, 32), (12, 8), (4, 4)),
+                   modules='all-one-third'):
+    """
+    From the raw acquisition to an augmented spectrum, on one in-vivo scan: every coil's spectrum
+    of a single transient (left, magnitude), then a row per pair of *kept* (coils, transients):
+    the samplers keep that many, the processing makes one spectrum of them (middle), the modules
+    of the grid's condition *modules* perturb it (right), the same draw in both. Real part over
+    the network's window, each spectrum over its own maximum magnitude; grey: the scan with
+    every coil and transient.
+    """
+    from matplotlib.colors import LinearSegmentedColormap
+    from matplotlib.patches import FancyArrowPatch
+    plt = paper_style()
+    data, water, names, _ = S.load_scans([stem.split('_')[0]])
+    i = list(names).index(stem)
+    basis = S.load_basis(S.BASIS_DIR)
+    first, last = basis.window()
+    ppm = basis.ppm[first:last]
+    with open(os.path.join(R.args.exp, 'specs', f'{modules}.json')) as f:
+        modules = json.load(f)['modules']
+
+    def spectrum(cond):
+        spec = np.fft.fft(S.process_scans(data[i:i + 1], water[i:i + 1], S.pipeline_spec(cond),
+                                          'cpu', seed=100).numpy()[0])[first:last]
+        return spec.real / np.abs(spec).max()
+    ref = spectrum('none')
+    raw = np.abs(np.fft.fft(np.asarray(data[i][:]).reshape(len(basis.t), -1, 32)[:, :, 0],
+                            axis=0))[first:last]
+    fig = plt.figure(figsize=(COL2, 0.95 * len(kept) + 0.85))
+    cells = fig.add_gridspec(len(kept), 3, width_ratios=(0.8, 1, 1), wspace=0.16, hspace=0.16,
+                             left=0.045, right=1.0, bottom=0.13, top=0.84)
+    ax = fig.add_subplot(cells[:, 0])
+    ax.pcolormesh(ppm, np.arange(raw.shape[1]) + 1, raw.T, shading='nearest', rasterized=True,
+                  cmap=LinearSegmentedColormap.from_list('teal', ['white', GALLERY[0][1]]))
+    ax.set_ylabel('Coil')
+    ax.set_yticks([1, 8, 16, 24, 32])
+    ax.invert_yaxis()
+    heads = [(ax, 'Raw acquisition', '32 coils, one of 32 transients')]
+    for r, (coils, transients) in enumerate(kept):
+        draw = [{'coil_sampling': {'per_sample': True, 'n_coils': [coils, coils]}},
+                {'average_sampling': {'per_sample': True, 'n_averages': [transients, transients]}}]
+        for c, (more, color) in enumerate((([], BEST_SINGLE_COLOR), (modules, AUGMENTRUM))):
+            cond = S.register_augment({'name': f'pipeline-{r}-{c}', 'samplers': draw,
+                                       'modules': more})
+            sx = fig.add_subplot(cells[r, c + 1])
+            sx.plot(ppm, ref, color=REF, lw=1.9, zorder=1)
+            sx.plot(ppm, spectrum(cond), color=color, lw=0.75, zorder=2)
+            sx.set_ylim(top=sx.get_ylim()[1] + 0.22 * np.ptp(sx.get_ylim()))
+            sx.set_yticks([])
+            sx.spines['left'].set_visible(False)
+            if r == len(kept) - 1:
+                sx.set_xlabel('Chemical shift [ppm]')
+            else:
+                sx.tick_params(labelbottom=False)
+            if not c:
+                sx.text(0.01, 0.97, f'{coils} of 32 coils, {transients} of 32 transients',
+                        transform=sx.transAxes, ha='left', va='top', fontsize=6.5, color=color)
+            if not r:
+                heads.append((sx, ('Samplers and processing', 'Modules')[c],
+                              ('coils and transients drawn, then combined',
+                               'all of them, at a third of the ablation strength')[c]))
+            sx.set_xlim(S.PPM_WINDOW[1], S.PPM_WINDOW[0])
+    ax.set_xlabel('Chemical shift [ppm]')
+    ax.set_xlim(S.PPM_WINDOW[1], S.PPM_WINDOW[0])
+    for k, (px, title, text) in enumerate(heads):
+        box = px.get_position()
+        fig.text(box.x0, box.y1 + 0.3 / fig.get_figheight(), title, fontweight='bold',
+                 fontsize=8, ha='left', va='bottom')
+        fig.text(box.x0, box.y1 + 0.1 / fig.get_figheight(), text, color=REF_TEXT, ha='left',
+                 va='bottom', fontsize=6.5)
+        if k:
+            fig.add_artist(FancyArrowPatch((box.x0 - 0.034, 0.485), (box.x0 - 0.006, 0.485),
+                                           transform=fig.transFigure, arrowstyle='-|>',
+                                           mutation_scale=9, color=INK, lw=1.0))
+    save(fig, R.args.out, name)
+    plt.close(fig)
+
+
+def naa_peak(fids, basis, points=2 ** 15):
+    """Each processed scan's NAA singlet, the FID zero-filled to *points*: its position (ppm) and
+    its linewidth (Hz): twice the half width at half height on the upfield side, where no other
+    peak leans on it, the real part phased at the peak."""
+    dt = float(basis.t[1] - basis.t[0])
+    hz = np.fft.fftfreq(points, d=dt)
+    ppm = basis.ppm[0] + hz * (basis.ppm[1] - basis.ppm[0]) * len(basis.t) * dt
+    near = np.where((ppm >= S.PPM_NAA[0] - 0.3) & (ppm <= S.PPM_NAA[1]))[0]
+    near = near[np.argsort(ppm[near])]
+    spec, ppm = np.fft.fft(fids, n=points, axis=-1)[:, near], ppm[near]
+    first = int(np.searchsorted(ppm, S.PPM_NAA[0]))
+    out = []
+    for s in spec:
+        k = first + np.abs(s[first:]).argmax()
+        high = (s * np.exp(-1j * np.angle(s[k]))).real >= np.abs(s[k]) / 2
+        out.append((ppm[k], (2 * np.argmin(high[k::-1]) - 1) / (points * dt)))
+    return np.array(out).T
+
+
+def paper_coverage(R, name, draws=8, least=20.0):
+    """
+    What the augmented spectra cover: the NAA SNR, linewidth ("naa_peak") and peak position of
+    every in-vivo scan as processed without augmentation and of *draws* augmented
+    versions of it under the grid's combinations, each drawn through the training pipeline
+    itself. Box: quartiles, line: median, whiskers: 5th to 95th percentile; shaded: the range of
+    the in-vivo scans. Linewidth and position only where the SNR is at least *least* (below it
+    the peak is lost in the noise).
+    """
+    plt = paper_style()
+    data, water, _, _ = S.load_scans()
+    basis = S.load_basis(S.BASIS_DIR)
+
+    def measure(cond, seed):
+        fids = S.process_scans(data, water, S.pipeline_spec(cond), 'cpu', seed=seed).numpy()
+        snr = S.scan_snr(fids, basis.ppm)
+        where, width = naa_peak(fids, basis)
+        seen = np.where(snr >= least, 1.0, np.nan)
+        return np.array([snr, width * seen, where * seen])
+    rows = [('In vivo, as processed', NONE_COLOR, measure('none', 0))]
+    for cond, text, color, _ in (GRID_NETS[1], GRID_NETS[2], GRID_NETS[4]):
+        S.register_augment(os.path.join(R.args.exp, 'specs', f'{cond}.json'))
+        rows.append((text, color, np.concatenate([measure(cond, 100 + k) for k in range(draws)],
+                                                 1)))
+    fig, axes = plt.subplots(1, 3, figsize=(COL2, 0.42 * len(rows) + 0.75), sharey=True)
+    jitter = np.random.default_rng(0)
+    for k, (ax, xlabel) in enumerate(zip(axes, (
+            'NAA SNR', 'NAA linewidth [Hz]', 'NAA peak position [ppm]'))):
+        ax.axvspan(np.nanmin(rows[0][2][k]), np.nanmax(rows[0][2][k]), color=TOOL_BAND, lw=0,
+                   zorder=0)
+        for y, (_, color, values) in enumerate(rows):
+            v = values[k][np.isfinite(values[k])]
+            q5, q25, q50, q75, q95 = np.percentile(v, [5, 25, 50, 75, 95])
+            ax.scatter(v, y + 0.2 + 0.12 * jitter.uniform(-1, 1, len(v)), s=1.6, color=color,
+                       alpha=0.35, linewidths=0, rasterized=True, zorder=2)
+            ax.plot([q5, q95], [y - 0.16, y - 0.16], color=color, lw=1.0, zorder=3)
+            ax.add_patch(plt.Rectangle((q25, y - 0.28), q75 - q25, 0.24, facecolor=color,
+                                       edgecolor=color, lw=1.0, alpha=0.35, zorder=3))
+            ax.plot([q50, q50], [y - 0.28, y - 0.04], color=color, lw=1.4, zorder=4)
+        ax.set_xlabel(xlabel)
+        ax.tick_params(axis='y', length=0)
+        ax.spines['left'].set_visible(False)
+        grid(ax, 'x')
+    axes[0].set_xscale('log')
+    axes[2].invert_xaxis()
+    axes[0].set_yticks(range(len(rows)))
+    axes[0].set_yticklabels([r[0] for r in rows])
+    for tick, (_, color, _) in zip(axes[0].get_yticklabels(), rows):
+        tick.set_color(color)
+    axes[0].set_ylim(len(rows) - 0.45, -0.55)
+    fig.tight_layout(w_pad=1.0, rect=(0, 0, 1, 1 - 0.34 / fig.get_figheight()))
+    fig.text(0.0, 1.0, f'{rows[0][2].shape[1]} scans, {draws} augmented draws of each; shaded: '
+             'the range of the scans as processed; linewidth and position: where the SNR is at '
+             f'least {least:g}\nBox: quartiles, line: median, whiskers: 5th to 95th percentile',
+             ha='left', va='top', color=REF_TEXT)
     save(fig, R.args.out, name)
     plt.close(fig)
 
@@ -1468,10 +1825,218 @@ def grid_table(R, name):
     print(path)
 
 
+#: the grid's families by what they model, each group in one hue (those of MAIN_GROUPS)
+HUES = (('Sampling, noise and combinations', '#009988', ('Sampling', 'Combinations', 'Noise')),
+        ('Frequency, phase and lineshape', '#4B3FA0', ('Frequency and phase', 'Line broadening')),
+        ('Background and artefacts', '#0077BB', ('Baseline', 'Macromolecules', 'Corruptions',
+                                                 'Other artifacts')))
+#: the networks of the figures that show a few: no augmentation, coils + transients, all
+HEADLINE = (GRID_NETS[0], GRID_NETS[1], GRID_NETS[4])
+
+
+def grid_change(R, cond, n, metric):
+    """A grid condition against no augmentation at *n* subjects, fold by fold (the same held-out
+    subjects): MOSAE in percent, anything else as a difference."""
+    v, b = fold_scores(R, cond, n, metric), fold_scores(R, 'none', n, metric)
+    k = min(len(v), len(b))
+    return 100 * (v[:k] - b[:k]) / b[:k] if metric == 'mosae' else v[:k] - b[:k]
+
+
+def grid_headline(R, name):
+    """The grid in one look: MOSAE and mean CCC against the training subjects without
+    augmentation, with coils + transients and with all augmentations (mean over the folds, band
+    +-SE), the three tools' range shaded."""
+    from matplotlib.patches import Patch
+    plt = paper_style()
+    fig, axes = plt.subplots(1, 2, figsize=(COL2, 2.55))
+    for ax, metric, ylabel in ((axes[0], 'mosae', 'MOSAE\n← better'),
+                               (axes[1], 'ccc_mean', "Lin's CCC, mean over metabolites\nbetter →")):
+        tools = [tool_score(R, m, metric) for m, *_ in PAPER_TOOLS]
+        ax.axhspan(min(tools), max(tools), color=TOOL_BAND, lw=0, zorder=0)
+        for cond, _, color, marker in HEADLINE:
+            fold_band(ax, NS, [fold_scores(R, cond, n, metric) for n in NS], color, marker)
+        ax.set_xticks(NS)
+        ax.set_xlabel('In-vivo training subjects')
+        ax.set_ylabel(ylabel)
+        grid(ax, 'y')
+    handles = [plt.Line2D([], [], color=color, marker=marker, lw=1.2, ms=3.4, mec='white',
+                          mew=0.4, label=text) for _, text, color, marker in HEADLINE]
+    handles.append(Patch(color=TOOL_BAND, label='FSL-MRS, LCModel, Osprey (range)'))
+    fig.legend(handles=handles, loc='upper center', ncol=4, bbox_to_anchor=(0.5, 1.0),
+               columnspacing=1.6)
+    fig.tight_layout(rect=(0, 0, 1, 0.92), w_pad=1.5)
+    save(fig, R.args.out, name)
+    plt.close(fig)
+
+
+def grid_ranking(R, name):
+    """
+    Every grid condition by what it gains over no augmentation at 1 subject, the largest gain in
+    MOSAE on top: MOSAE in percent (left) and mean CCC (right), mean over the folds +- SE; bar:
+    1 subject, dot: 8 subjects; a hue per group of "HUES".
+    """
+    from matplotlib.patches import Patch
+    plt = paper_style()
+    rows = [(c, f'{family}: {text}', color) for _, color, families in HUES
+            for family, members in grid_groups() if family in families for c, text, *_ in members]
+    rows.sort(key=lambda row: grid_change(R, row[0], 1, 'mosae').mean())
+    fig, axes = plt.subplots(1, 2, figsize=(COL2, 0.17 * len(rows) + 1.05), sharey=True)
+    for ax, metric, xlabel in ((axes[0], 'mosae', 'MOSAE against no augmentation [%]\n← better'),
+                               (axes[1], 'ccc_mean', 'Mean CCC against no augmentation\nbetter →')):
+        for y, (c, _, color) in enumerate(rows):
+            m, se = mean_se(grid_change(R, c, 1, metric))
+            ax.barh(y, m, height=0.66, color=color, alpha=0.4, lw=0, zorder=2)
+            ax.plot([m - se, m + se], [y, y], color=color, lw=0.9, zorder=3)
+            m, se = mean_se(grid_change(R, c, 8, metric))
+            ax.errorbar(m, y, xerr=se, fmt='o', color=color, ms=3.2, mec='white', mew=0.4,
+                        elinewidth=0.9, zorder=4)
+        ax.axvline(0, color=NONE_COLOR, lw=0.9, zorder=1)
+        ax.set_xlabel(xlabel)
+        ax.tick_params(axis='y', length=0)
+        ax.spines['left'].set_visible(False)
+        grid(ax, 'x')
+    axes[0].set_yticks(range(len(rows)))
+    axes[0].set_yticklabels([r[1] for r in rows])
+    for tick, (_, _, color) in zip(axes[0].get_yticklabels(), rows):
+        tick.set_color(color)
+    axes[0].set_ylim(len(rows) - 0.4, -0.6)
+    fig.legend(handles=[Patch(color=color, label=text) for text, color, _ in HUES],
+               loc='upper center', ncol=3, bbox_to_anchor=(0.5, 1.0), columnspacing=1.6)
+    fig.legend(handles=[
+        Patch(color=INK, alpha=0.4, lw=0, label=subjects(1)),
+        plt.Line2D([], [], ls='', marker='o', color=INK, ms=3.2, label=subjects(8)),
+        plt.Line2D([], [], color=INK, lw=0.9, label='± standard error over the folds')],
+        loc='upper center', ncol=3, columnspacing=1.6,
+        bbox_to_anchor=(0.5, 1.0 - 0.17 / fig.get_figheight()))
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.4 / fig.get_figheight()), w_pad=1.5)
+    save(fig, R.args.out, name)
+    plt.close(fig)
+
+
+def grid_matrix(R, name):
+    """
+    The whole grid: every condition (rows, by family) at every number of training subjects
+    (columns) against no augmentation on the same folds, MOSAE in percent (left) and mean CCC
+    (right), mean over the folds; the value in the cell, blue better, red worse (Tol's BuRd).
+    """
+    from matplotlib.colors import LinearSegmentedColormap
+    plt = paper_style()
+    rows = [(c, f'{family}: {text}') for family, members in grid_groups()
+            for c, text, *_ in members]
+    ends = np.cumsum([len(members) for _, members in grid_groups()])[:-1]
+    cmap = LinearSegmentedColormap.from_list('BuRd', BURD)
+    fig, axes = plt.subplots(1, 2, figsize=(COL2, 0.165 * len(rows) + 0.75), sharey=True)
+    for ax, metric, lim, title in ((axes[0], 'mosae', 25.0, 'MOSAE against no augmentation [%]'),
+                                   (axes[1], 'ccc_mean', 0.25,
+                                    'Mean CCC against no augmentation')):
+        v = np.array([[grid_change(R, c, n, metric).mean() for n in NS] for c, _ in rows])
+        worse = v if metric == 'mosae' else -v
+        ax.imshow(worse, cmap=cmap, vmin=-lim, vmax=lim, aspect='auto')
+        for i in range(len(rows)):
+            for j in range(len(NS)):
+                ax.text(j, i, num(v[i, j], 0).rstrip('.') if metric == 'mosae'
+                        else num(v[i, j]).replace('0.', '.', 1), ha='center', va='center',
+                        fontsize=5.8, color='white' if abs(worse[i, j]) > 0.75 * lim else INK)
+        for end in ends:
+            ax.axhline(end - 0.5, color='white', lw=2.5)
+        ax.set_xticks(range(len(NS)))
+        ax.set_xticklabels(NS)
+        ax.set_xlabel('In-vivo training subjects')
+        ax.set_title(title, fontsize=7.5, pad=4)
+        ax.tick_params(length=0)
+        for side in ax.spines.values():
+            side.set_visible(False)
+    axes[0].set_yticks(range(len(rows)))
+    axes[0].set_yticklabels([text for _, text in rows])
+    fig.tight_layout(w_pad=0.8)
+    save(fig, R.args.out, name)
+    plt.close(fig)
+
+
+def grid_metabolites(R, name, ns=(1, 8)):
+    """
+    What augmentation does per metabolite: Lin's CCC (mean over the folds) of the headline
+    networks at each of *ns* subjects, a row per metabolite (by mean concentration), a line from
+    no augmentation to coils + transients; the three tools' range as a bar.
+    """
+    from matplotlib.patches import Patch
+    plt = paper_style()
+    ts = R.ts
+    mets = [ts.names[i] for i in np.argsort(-ts.concentrations.mean(0))
+            if ts.names[i] not in S.MM_NAMES]
+    tools = np.array([[S.concentration_metrics(R.tool(m), ts.concentrations, ts.names)[
+        f'ccc_{x}'] for x in mets] for m, *_ in PAPER_TOOLS])
+    y = np.arange(len(mets))
+    fig, axes = plt.subplots(1, len(ns), figsize=(COL2, 0.2 * len(mets) + 0.95), sharex=True,
+                             sharey=True)
+    for ax, n in zip(axes, ns):
+        ax.barh(y, tools.max(0) - tools.min(0), left=tools.min(0), height=0.62, color=TOOL_BAND,
+                lw=0, zorder=1)
+        v = [np.array([fold_scores(R, c, n, f'ccc_{x}').mean() for x in mets])
+             for c, *_ in HEADLINE]
+        ax.hlines(y, v[0], v[1], color=REF, lw=0.9, zorder=2)
+        for values, (_, _, color, marker) in zip(v, HEADLINE):
+            ax.plot(values, y, ls='', marker=marker, color=color, ms=3.8, mec='white', mew=0.4,
+                    zorder=3)
+        ax.set_title(f'Networks trained on {subjects(n)}', fontsize=7.5, pad=3)
+        ax.set_xlabel("Lin's CCC")
+        ax.tick_params(axis='y', length=0)
+        ax.spines['left'].set_visible(False)
+        grid(ax, 'x')
+    axes[0].set_yticks(y)
+    axes[0].set_yticklabels([label(m) for m in mets])
+    axes[0].set_ylim(len(mets) - 0.4, -0.6)
+    handles = [plt.Line2D([], [], ls='', marker=marker, color=color, ms=3.8, label=text)
+               for _, text, color, marker in HEADLINE]
+    handles.append(Patch(color=TOOL_BAND, label='FSL-MRS, LCModel, Osprey (range)'))
+    fig.legend(handles=handles, loc='upper center', ncol=4, bbox_to_anchor=(0.5, 1.0),
+               columnspacing=1.6, handletextpad=0.3)
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.22 / fig.get_figheight()), w_pad=1.2)
+    save(fig, R.args.out, name)
+    plt.close(fig)
+
+
+def grid_scatter(R, n, name, mets=('Glu', 'Gln', 'GSH', 'Lac', 'sI', 'GABA')):
+    """Estimated against true concentrations of *mets* on the MOSAE scale, every test spectrum a
+    dot: LCModel and the headline networks of fold 0 at *n* subjects (rows)."""
+    from matplotlib.patheffects import withStroke
+    plt = paper_style()
+    rows = [(PAPER_TOOLS[1][1], R.tool(PAPER_TOOLS[1][0]), PAPER_TOOLS[1][2])]
+    rows += [('\n'.join(text.rsplit(' ', 1)), R.net(c, n), color)
+             for c, text, color, _ in HEADLINE]
+    fig, axes = plt.subplots(len(rows), len(mets), figsize=(COL2, 0.96 * len(rows) + 0.45),
+                             sharex='col', sharey='col')
+    for r, (text, con, color) in enumerate(rows):
+        y, y_hat = R.on_scale(con)
+        for c, met in enumerate(mets):
+            ax, i = axes[r, c], R.ts.names.index(met)
+            lo, hi = np.percentile(y[:, i], [0.5, 99.5])
+            lim = (lo - 0.3 * (hi - lo), hi + 0.3 * (hi - lo))
+            ax.plot(lim, lim, color=REF, lw=0.8, zorder=1)
+            ax.scatter(y[:, i], y_hat[:, i], s=1.5, color=color, alpha=0.3, lw=0, rasterized=True,
+                       zorder=2)
+            ax.text(0.05, 0.96, f'CCC {num(S.lin_ccc(y[:, i], y_hat[:, i]))}',
+                    transform=ax.transAxes, ha='left', va='top', fontsize=6.5, zorder=4,
+                    path_effects=[withStroke(linewidth=1.8, foreground='white')])
+            ax.set_xlim(lim)
+            ax.set_ylim(lim)
+            ax.set_aspect('equal')
+            ax.locator_params(nbins=3)
+            if r == 0:
+                ax.set_title(label(met), fontweight='bold', fontsize=7.5, pad=3)
+        axes[r, 0].set_ylabel(text, color=color, fontweight='bold')
+    fig.supxlabel('True concentration [MOSAE scale]', fontsize=7.5)
+    fig.supylabel(f'Estimated; networks trained on {subjects(n)}', fontsize=7.5)
+    fig.tight_layout(h_pad=0.4, w_pad=0.3)
+    save(fig, R.args.out, name)
+    plt.close(fig)
+
+
 def fig_grid(R):
     """
     The cross-validated grid's paper figures (svs_ablation.py grid; --exp its folder):
-    <out>/main and <out>/appendix, the single-spectrum figures from fold 0, and the table.
+    <out>/main, <out>/appendix and <out>/showcase, the single-spectrum figures from fold 0, and
+    the table.
     """
     out = R.args.out
     every = [c for _, m in grid_groups() for c, *_ in m]
@@ -1486,7 +2051,6 @@ def fig_grid(R):
     paper_fits(R, 1, 'fig_fits_n1')
     paper_distributions(R, 1, 'fig_distributions_n1')
     paper_augmentations(R, 'fig_augmentations')
-    paper_modules(R, 'fig_modules')
     paper_tsne(R, 'fig_tsne')
     paper_invivo(R, 8, 'fig_invivo_fits')
     R.args.out = os.path.join(out, 'appendix')
@@ -1506,6 +2070,16 @@ def fig_grid(R):
     paper_selection_check(R, 'fig_selection_check')
     paper_binned(R, np.asarray(R.ts.snr, float), 'SNR (NAA)', 'fig_snr')
     paper_binned(R, naa_linewidth(R.ts), 'NAA linewidth [Hz]', 'fig_linewidth')
+    R.args.out = os.path.join(out, 'showcase')
+    paper_pipeline(R, 'fig_pipeline')
+    paper_gallery(R, 'fig_gallery')
+    paper_tsne_coverage(R, 'fig_tsne_coverage')
+    paper_coverage(R, 'fig_coverage')
+    grid_headline(R, 'grid_headline')
+    grid_ranking(R, 'grid_ranking')
+    grid_matrix(R, 'grid_matrix')
+    grid_metabolites(R, 'grid_metabolites')
+    grid_scatter(R, 1, 'grid_scatter_n1')
     R.args.out = out
     grid_table(R, 'grid_scores')
 
