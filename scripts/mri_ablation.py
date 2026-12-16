@@ -803,6 +803,7 @@ def fig_training(runs, acceleration, out):
     axes[0, 0].legend(loc='lower left', ncol=len(NETS), bbox_to_anchor=(0.0, 1.16),
                       handletextpad=0.4, columnspacing=1.2)
     fig.supxlabel('Training steps [thousands]', y=0.0, fontsize=7.5)
+    fig.text(0.9, -0.03, 'One line per training seed', ha='right', va='top', color=svf.REF_TEXT)
     svf.save(fig, out, f'mri_training_acc{acceleration}')
     plt.close(fig)
 
