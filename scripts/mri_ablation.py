@@ -60,7 +60,7 @@ CENTRE = {4: 0.08, 8: 0.04}
 MODELS = {'varnet': 3e-4, 'unet': 1e-3}
 CASCADES, CHANS, SENS_CHANS, UNET_CHANS, POOLS = 12, 18, 8, 32, 4
 CONDITIONS = ('none', 'mraugment', 'mraugment-sinc', 'augmentrum')
-TRAIN = dict(batch=8, max_steps=20_000, eval_every=2000, workers=4)
+TRAIN = dict(batch=8, max_steps=20_000, eval_every=2000, patience=None, workers=4)
 POOL = 16                                   # scans whose slices a step's batch is drawn from
 
 #: MRAugment's released multi-coil setting: a transform's weight times the strength is its
@@ -501,8 +501,8 @@ def train(cfg):
     """
     One run (model, condition, acceleration, n_subjects, seed): trains for max_steps on slices of
     the seed's first n_subjects training subjects, new masks every step, scores the validation
-    scans every eval_every steps and keeps the weights of the best SSIM. A finished run is
-    skipped.
+    scans every eval_every steps and keeps the weights of the best SSIM. With a patience it
+    stops earlier, once that SSIM has not improved for so many steps. A finished run is skipped.
     """
     rid = run_id(cfg)
     run_dir = os.path.join(cfg['out'], 'runs', rid)
@@ -559,7 +559,8 @@ def train(cfg):
               f"{row['val_ssim']:.4f}  PSNR {row['val_psnr']:.2f}  NMSE {row['val_nmse']:.4f}  "
               f"({(time.time() - t_start - t_val) / step * 1e3:.0f} ms/step, validation "
               f"{t_val / len(history):.0f} s)", flush=True)
-        if step == cfg['max_steps']:
+        if step == cfg['max_steps'] or (cfg['patience']
+                                        and step - best['step'] >= cfg['patience']):
             break
 
     svs.write_json(dict(run_id=rid, config=cfg, train_subjects=subjects,
@@ -2063,6 +2064,8 @@ def main(argv=None):
         p.add_argument('--seed', type=int, default=0)
         p.add_argument('--max-steps', type=int, default=TRAIN['max_steps'])
         p.add_argument('--eval-every', type=int, default=TRAIN['eval_every'])
+        p.add_argument('--patience', type=int, default=TRAIN['patience'],
+                       help='stop once the validation SSIM has not improved for so many steps')
         p.add_argument('--batch', type=int, default=TRAIN['batch'], help='slices per step')
         p.add_argument('--workers', type=int, default=TRAIN['workers'], help='scan readers')
         p.add_argument('--data-dir', default=DATA_DIR, help='the unpacked multicoil folders')
