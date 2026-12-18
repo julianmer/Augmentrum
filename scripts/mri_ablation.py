@@ -95,6 +95,17 @@ RECIPES = {'augmentrum': SPATIAL,
            'augmentrum-wide': dict(SPATIAL, translation_frac=0.25, max_z_angle_deg=180.0,
                                    zoom_min=0.75, zoom_max=1.25, shear_max=0.27,
                                    allow_rot90=True)}
+#: the third ablation's conditions: each transform of the module's own recipe alone, at the
+#: recipe's size, and its quarter turns. The module has no setting for its flips, so the
+#: augmenter takes them out of every draw but single-flips'
+IDLE = dict(SPATIAL, translation_frac=0.0, max_z_angle_deg=0.0, zoom_min=1.0, zoom_max=1.0,
+             shear_max=0.0)
+ALONE = {'single-shift': dict(IDLE, translation_frac=SPATIAL['translation_frac']),
+         'single-rotation': dict(IDLE, max_z_angle_deg=SPATIAL['max_z_angle_deg']),
+         'single-zoom': dict(IDLE, zoom_min=SPATIAL['zoom_min'], zoom_max=SPATIAL['zoom_max']),
+         'single-shear': dict(IDLE, shear_max=SPATIAL['shear_max']),
+         'single-flips': IDLE,
+         'single-quarters': dict(IDLE, allow_rot90=True)}
 
 
 #**************#
@@ -297,15 +308,19 @@ def augmenter(condition, max_steps, rng):
     The condition's transform of a step's coil images (n, coils, H, W), (images, step):
     mraugment and mraugment-sinc draw as MRAugment does, its strength rising over the training,
     and differ in how the affine reads the image; only-<kind> is mraugment-sinc with one kind of
-    transform; augmentrum and its wider variants are the module's own recipe.
+    transform; augmentrum and its wider variants are the module's own recipe, single-<kind> one
+    of its transforms.
     """
     if condition == 'none':
         return lambda images, step: images
-    if condition in RECIPES:
-        spatial = SpatialAugmentations(**RECIPES[condition])
+    if condition in RECIPES or condition in ALONE:
+        spatial = SpatialAugmentations(**(RECIPES | ALONE)[condition])
+        flips = ({} if condition in RECIPES or condition == 'single-flips'
+                 else dict(do_flip=False, flip_x=False, flip_y=False))
         return lambda images, step: spatial.apply(
             images.permute(0, 2, 3, 1),
-            aug_spec_list=spatial.sample_augmentations(len(images), rng=rng),
+            aug_spec_list=[dict(spec, **flips)
+                           for spec in spatial.sample_augmentations(len(images), rng=rng)],
         )[0].permute(0, 3, 1, 2).to(images.dtype)
     c = MRAUGMENT['decay']
     strength = lambda step: (MRAUGMENT['strength'] * (1 - math.exp(-c * step / max_steps))
@@ -618,6 +633,13 @@ SINGLE = (NETS[1][:3], NETS[2][:3]) + tuple(
     (f'only-{kind}', f'{text} alone', svf.BEST_SINGLE_COLOR) for kind, text in (
         ('flips', 'Flips'), ('quarters', 'Quarter turns'), ('translation', 'Translation'),
         ('rotation', 'Rotation'), ('zoom', 'Scaling'), ('shear', 'Shearing')))
+#: the result figures' network, and the ablation's families: (family, its conditions and labels)
+MODEL = 'varnet'
+FAMILIES = (('Ranges', (('augmentrum', 'Augmentrum'), ('augmentrum-x2', 'Ranges ×2'),
+                        ('augmentrum-x4', 'Ranges ×4'), ('augmentrum-wide', 'Wide ranges'))),
+            ('Rigid moves', (('single-shift', 'Shift'), ('single-rotation', 'Rotation'),
+                             ('single-flips', 'Flips'), ('single-quarters', 'Quarter turns'))),
+            ('Scaling and shearing', (('single-zoom', 'Scaling'), ('single-shear', 'Shearing'))))
 #: how a moved image is read: (label, colour, marker, by sinc interpolation), and the same named
 #: by the tool for the comparison
 READINGS = (('Bilinear', '#CC6677', 's', False), ('Sinc', svf.AUGMENTRUM, '^', True))
@@ -1393,6 +1415,74 @@ def fig_subjects(runs, out, nets):
     plt.close(fig)
 
 
+def scored(runs, condition, acceleration, contrast=None):
+    """A condition's test SSIM with the network "MODEL" {training subjects: per test subject, the
+    mean over the training seeds}, over all scans or one contrast's."""
+    scores = {}
+    for (model, c, a, n), cell in runs.items():
+        if (model, c, a) == (MODEL, condition, acceleration):
+            seeds = [run['contrasts'][contrast]['ssim'] if contrast else run['ssim']
+                     for run in cell.values()]
+            if all(map(len, seeds)):
+                scores[n] = np.mean(seeds, 0)
+    return dict(sorted(scores.items()))
+
+
+def subject_line(ax, sizes, scores, color, marker, **kw):
+    """A condition's scores (see "scored") against its training subjects, the sizes equally
+    spaced: the mean over the test subjects with a +-SE band; returns the last mean."""
+    return svf.fold_band(ax, [sizes.index(n) for n in scores], list(scores.values()), color,
+                         marker, **kw)
+
+
+def fig_against_subjects(runs, out, name, panels):
+    """The test SSIM against the training subjects without augmentation and with Augmentrum
+    (mean over the test subjects, band +-SE), a panel per (title, acceleration, contrast or
+    None for all scans) of *panels*."""
+    plt = svf.paper_style()
+    fig, axes = plt.subplots(1, len(panels), figsize=(svf.COL2, 2.55), sharey=True)
+    for ax, (title, acceleration, contrast) in zip(axes, panels):
+        sizes = list(scored(runs, 'none', acceleration))
+        for condition, _, color, marker in MAIN:
+            subject_line(ax, sizes, scored(runs, condition, acceleration, contrast), color,
+                         marker)
+        ax.set_xticks(range(len(sizes)), sizes)
+        ax.set_xlabel('Training subjects')
+        ax.set_title(title)
+        svf.grid(ax, 'y')
+    axes[0].set_ylabel('Test SSIM\nbetter →')
+    handles = [plt.Line2D([], [], color=color, marker=marker, lw=1.2, ms=3.4, mec='white',
+                          mew=0.4, label=text) for _, text, color, marker in MAIN]
+    fig.legend(handles=handles, loc='upper center', ncol=2, bbox_to_anchor=(0.5, 1.0))
+    fig.tight_layout(rect=(0, 0, 1, 0.9), w_pad=1.5)
+    svf.save(fig, out, name)
+    plt.close(fig)
+
+
+def fig_families(runs, out, acceleration=8):
+    """
+    Every scored condition of the ablation against the training subjects, a panel per family
+    with no augmentation in each: the test SSIM, mean over the test subjects with a +-SE band.
+    The axis spans the augmented networks, which no augmentation leaves where subjects are few.
+    """
+    scores = {c: scored(runs, c, acceleration)
+              for c in ['none'] + [c for _, members in FAMILIES for c, _ in members]}
+    sizes = list(scores['none'])
+    groups = [(family, [(c, text, *style) for (c, text), style in zip(members, svf.VARIANT_STYLE)
+                        if scores[c]]) for family, members in FAMILIES]
+    means = [v.mean() for c, s in scores.items() if c != 'none' for v in s.values()]
+    low, high = min(means), max(means + [scores['none'][sizes[-1]].mean()])
+
+    def draw(ax, condition, color, marker):
+        return subject_line(ax, sizes, scores[condition], color, marker, ms=3, lw=1.1)
+    svf.family_panels(argparse.Namespace(args=argparse.Namespace(out=out)), draw,
+                      'Training subjects', f'Test SSIM, {acceleration}×', 'families',
+                      len(sizes) - 0.4, xlim=(-0.4, len(sizes) - 0.6), xticks=range(len(sizes)),
+                      xticklabels=sizes, label_from=len(sizes) - 0.85,
+                      ylim=(low - 0.1 * (high - low), high + 0.1 * (high - low)),
+                      groups=[group for group in groups if group[1]])
+
+
 def strips(runs, out, name, conditions, against, ylabel):
     """
     What *conditions* (as "NETS") change in the test SSIM against the condition *against*
@@ -1967,7 +2057,7 @@ def main(argv=None):
         if name == 'train':
             p.add_argument('--model', required=True, choices=list(MODELS))
             p.add_argument('--condition', required=True,
-                           choices=CONDITIONS + tuple(ONLY) + tuple(RECIPES)[1:])
+                           choices=CONDITIONS + tuple(ONLY) + tuple(RECIPES)[1:] + tuple(ALONE))
             p.add_argument('--acceleration', type=int, required=True, choices=list(CENTRE))
             p.add_argument('--n-subjects', type=int, required=True, help='training subjects')
         p.add_argument('--seed', type=int, default=0)
