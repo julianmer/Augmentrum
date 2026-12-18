@@ -610,9 +610,8 @@ FIGURES = 'results/chbh/figures/spatial_grid'
 GRID_NETS = (('none', 'No augmentation', svf.NONE_COLOR, 'o'),
              ('shift', 'Sub-voxel shift', svf.BEST_SINGLE_COLOR, 's'),
              ('spatial', 'Spatial transforms', svf.AUGMENTRUM, '^'))
-EARLY = ('No augmentation,\nstopped early', '#999999', 'v')
+EARLY = ('Stopped early', '#999999', 'v')
 FSL = ('FSL-MRS', '#EE7733')
-NOTE = 'Mean over the folds; band: ± standard error'
 
 
 def grid_runs(grid_dir, fsl_dir):
@@ -646,24 +645,39 @@ def folds(runs, variant, n):
     return [runs[key] for key in sorted(runs) if key[:2] == (variant, n)]
 
 
-def against_subjects(ax, runs, fsl, metric, label_x, gap=0.09):
+def entries(plt, nets=GRID_NETS, markers=True, early=False, fsl=False):
+    """The legend's entries: the networks, no augmentation stopped at its lowest held-out loss
+    and FSL-MRS."""
+    rows = [plt.Line2D([], [], color=color, marker=marker if markers else None, ms=3.4, lw=1.2,
+                       mec='white', mew=0.4, label=text) for _, text, color, marker in nets]
+    if early:
+        rows.append(plt.Line2D([], [], color=EARLY[1], marker=EARLY[2], ms=3.4, lw=1.0,
+                               mec='white', mew=0.4, label=EARLY[0]))
+    if fsl:
+        rows.append(plt.Line2D([], [], color=FSL[1], lw=1.2, ls=svf.DASH, label=FSL[0]))
+    return rows
+
+
+def legend_above(fig, rows, pad=0.02):
+    """One legend for every panel: a centred row above them."""
+    boxes = [ax.get_position() for ax in fig.axes]
+    fig.legend(handles=rows, loc='lower center', ncol=len(rows),
+               bbox_to_anchor=((min(b.x0 for b in boxes) + max(b.x1 for b in boxes)) / 2,
+                               max(b.y1 for b in boxes) + pad))
+
+
+def against_subjects(ax, runs, fsl, metric):
     """The networks at their last step and no augmentation stopped early against the training
-    subjects, FSL-MRS dashed where *metric* is a repeatability; labelled at *label_x*, the labels
-    *gap* of the axis apart."""
-    items = []
+    subjects (mean over the folds, band: +- SE), FSL-MRS dashed where *metric* is a
+    repeatability."""
     for variant, text, color, marker in GRID_NETS + (('none', *EARLY),):
         early = text == EARLY[0]
         values = [[at(r, r['best'] if early else -1, metric) for r in folds(runs, variant, n)]
                   for n in SIZES]
-        items.append((svf.fold_band(ax, SIZES, values, color, marker,
-                                    lw=1.0 if early else 1.2), text, color))
+        svf.fold_band(ax, SIZES, values, color, marker, lw=1.0 if early else 1.2)
     if metric != 'mosae':
-        y = np.mean([scores(r)[metric] for r in fsl.values()])
-        ax.axhline(y, color=FSL[1], lw=1.2, ls=svf.DASH, zorder=1)
-        items.append((y, *FSL))
-    if label_x is not None:
-        lo, hi = ax.get_ylim()
-        svf.side_labels(ax, items, label_x, gap * (hi - lo), x_from=7.15)
+        ax.axhline(np.mean([scores(r)[metric] for r in fsl.values()]), color=FSL[1], lw=1.2,
+                   ls=svf.DASH, zorder=1)
     ax.set_xlim(0.7, 7.3)
     ax.set_xticks(SIZES)
     ax.set_xlabel('In-vivo training subjects')
@@ -673,13 +687,12 @@ def against_subjects(ax, runs, fsl, metric, label_x, gap=0.09):
 def fig_subjects(runs, fsl, out):
     """Test MOSAE and the held-out repeatability against the training subjects."""
     plt = svf.paper_style()
-    fig, axes = plt.subplots(1, 2, figsize=(svf.COL2, 2.6), gridspec_kw=dict(wspace=1.0))
+    fig, axes = plt.subplots(1, 2, figsize=(svf.COL2, 2.6), gridspec_kw=dict(wspace=0.3))
     for ax, metric, ylabel in ((axes[0], 'mosae', 'Test MOSAE'),
                                (axes[1], 'icc_mean', 'Repeatability, mean ICC')):
-        against_subjects(ax, runs, fsl, metric, 7.75)
+        against_subjects(ax, runs, fsl, metric)
         ax.set_ylabel(ylabel)
-    axes[0].text(0.0, 1.03, NOTE + '; 7 subjects: eight folds, one subject held out each',
-                 transform=axes[0].transAxes, ha='left', va='bottom', color=svf.REF_TEXT)
+    legend_above(fig, entries(plt, early=True, fsl=True))
     svf.save(fig, out, 'chbh_subjects')
     plt.close(fig)
 
@@ -687,24 +700,22 @@ def fig_subjects(runs, fsl, out):
 def fig_ratios(runs, fsl, out):
     """The held-out repeatability of every ratio against the training subjects."""
     plt = svf.paper_style()
-    fig, axes = plt.subplots(1, len(RATIOS), figsize=(svf.COL2, 2.1), sharey=True,
-                             gridspec_kw=dict(wspace=0.25))
-    for i, (ax, key) in enumerate(zip(axes, RATIOS)):
-        against_subjects(ax, runs, fsl, f'icc_{key}', 7.75 if i == len(RATIOS) - 1 else None,
-                         gap=0.13)
+    fig, axes = plt.subplots(1, len(RATIOS), figsize=(svf.COL2, 2.0), sharey=True,
+                             gridspec_kw=dict(wspace=0.12))
+    for ax, key in zip(axes, RATIOS):
+        against_subjects(ax, runs, fsl, f'icc_{key}')
         ax.set_title(f'{svf.label(key)} / tCr')
         ax.set_xlabel('')
-    fig.supxlabel('In-vivo training subjects', y=-0.04)
+    fig.supxlabel('In-vivo training subjects', y=-0.06, fontsize=7.5)
     axes[0].set_ylabel('Repeatability, ICC')
-    axes[0].text(0.0, 1.16, NOTE, transform=axes[0].transAxes, ha='left', va='bottom',
-                 color=svf.REF_TEXT)
+    legend_above(fig, entries(plt, early=True, fsl=True), pad=0.1)
     svf.save(fig, out, 'chbh_ratios')
     plt.close(fig)
 
 
 def fig_gain(runs, out):
     """What each augmentation changes against no augmentation, fold by fold (the same held-out
-    subjects), both at the last step: the folds as dots, their mean +- SE."""
+    subjects), both at the last step: the folds open, their mean +- SE filled."""
     plt = svf.paper_style()
     fig, axes = plt.subplots(1, 2, figsize=(svf.COL2, 2.6), gridspec_kw=dict(wspace=0.35))
     for ax, metric, ylabel, change in (
@@ -722,39 +733,38 @@ def fig_gain(runs, out):
                 ax.plot(np.full(len(d), n + dx), d, ls='none', marker=marker, ms=2.4,
                         mfc='white', mec=color, mew=0.6, alpha=0.8, zorder=2)
                 ax.errorbar(n + dx, m, yerr=se, fmt=marker, color=color, ms=4, mec='white',
-                            mew=0.4, elinewidth=1.0, capsize=0, zorder=3,
-                            label=text if n == SIZES[0] else None)
+                            mew=0.4, elinewidth=1.0, capsize=0, zorder=3)
         ax.axhline(0, color=svf.NONE_COLOR, lw=0.9, zorder=1)
         ax.set_xlim(0.5, 7.5)
         ax.set_xticks(SIZES)
         ax.set_xlabel('In-vivo training subjects')
         ax.set_ylabel(ylabel)
         svf.grid(ax, 'y')
-    axes[0].legend(loc='lower left', ncol=3, bbox_to_anchor=(0.0, 1.0), handletextpad=0.2,
-                   columnspacing=1.0)
-    axes[1].text(1.0, 1.03, 'Open: the folds; filled: their mean ± standard error',
-                 transform=axes[1].transAxes, ha='right', va='bottom', color=svf.REF_TEXT)
+    legend_above(fig, entries(plt, GRID_NETS[1:])
+                 + [plt.Line2D([], [], ls='none', marker='o', ms=2.6, mfc='white',
+                               mec=svf.NONE_COLOR, mew=0.6, label='One fold')])
     svf.save(fig, out, 'chbh_gain')
     plt.close(fig)
 
 
 def fig_training(runs, out):
-    """Test MOSAE and the held-out repeatability over training, one column per training-set
-    size; no augmentation's evaluation of lowest held-out loss marked in every fold."""
+    """Test MOSAE and the held-out repeatability over training (mean over the folds, band: +-
+    SE), one column per training-set size; no augmentation's evaluation of lowest held-out loss
+    marked in every fold."""
     plt = svf.paper_style()
     fig, axes = plt.subplots(2, len(SIZES), figsize=(svf.COL2, 3.8), sharex=True,
                              sharey='row', gridspec_kw=dict(wspace=0.12, hspace=0.12))
     for row, (metric, ylabel) in enumerate((('mosae', 'Test MOSAE'),
                                             ('icc_mean', 'Repeatability, mean ICC'))):
         for col, n in enumerate(SIZES):
-            ax, items = axes[row, col], []
+            ax = axes[row, col]
             for variant, text, color, _ in GRID_NETS:
                 rs = folds(runs, variant, n)
                 if not rs:
                     continue
                 steps = np.array([h['step'] for h in rs[0]['history']]) / 1000
-                values = [[at(r, k, metric) for r in rs] for k in range(len(steps))]
-                items.append((svf.fold_band(ax, steps, values, color), text, color))
+                svf.fold_band(ax, steps, [[at(r, k, metric) for r in rs]
+                                          for k in range(len(steps))], color)
             for r in folds(runs, 'none', n):
                 ax.plot(r['history'][r['best']]['step'] / 1000, at(r, r['best'], metric),
                         ls='none', marker=EARLY[2], ms=3.4, mfc='white', mec=svf.NONE_COLOR,
@@ -763,15 +773,12 @@ def fig_training(runs, out):
                 ax.set_title(svf.subjects(n))
             if col == 0:
                 ax.set_ylabel(ylabel)
-            if col == len(SIZES) - 1:
-                lo, hi = ax.get_ylim()
-                svf.side_labels(ax, items, 44, 0.08 * (hi - lo))
             svf.grid(ax, 'y')
     axes[0, 0].set_xlim(0, 41)
-    fig.supxlabel('Training steps [thousands]', y=0.0)
-    axes[0, 0].text(0.0, 1.17, NOTE + '; open triangles: no augmentation at its lowest held-out '
-                    'loss, each fold', transform=axes[0, 0].transAxes, ha='left', va='bottom',
-                    color=svf.REF_TEXT)
+    fig.supxlabel('Training steps [thousands]', y=0.0, fontsize=7.5)
+    legend_above(fig, entries(plt, markers=False)
+                 + [plt.Line2D([], [], ls='none', marker=EARLY[2], ms=3.4, mfc='white',
+                               mec=svf.NONE_COLOR, mew=0.8, label=EARLY[0])], pad=0.05)
     svf.save(fig, out, 'chbh_training')
     plt.close(fig)
 
@@ -859,7 +866,7 @@ def fig_maps(grid_dir, fsl_dir, n, out, fold=0, run=0):
     """
     The ratio maps of fold *fold*'s first held-out subject in one run over its anatomy: FSL-MRS
     and the networks trained on *n* subjects (last step), one row per ratio on FSL-MRS' range,
-    in the voxels FSL-MRS fitted a total creatine in.
+    in the voxels FSL-MRS fitted a total creatine in in every run.
     """
     plt = svf.paper_style()
     maps = {}
@@ -867,10 +874,10 @@ def fig_maps(grid_dir, fsl_dir, n, out, fold=0, run=0):
         pred = np.load(os.path.join(run_path(grid_dir, variant, n, fold), 'predictions.npz'))
         maps[text] = pred['ratios'][:, run]
     voxels = pred['voxels']
-    maps = {FSL[0]: fsl_ratios(voxels, fsl_dir)[:, run], **maps}
+    fsl = fsl_ratios(voxels, fsl_dir)
+    maps = {FSL[0]: fsl[:, run], **maps}
     subject = voxels[:, 0].min()
-    here = (voxels[:, 0] == subject) & np.isfinite(maps[FSL[0]]).all(1)
-    colors = {FSL[0]: FSL[1], **{text: color for _, text, color, _ in GRID_NETS}}
+    here = (voxels[:, 0] == subject) & np.isfinite(fsl).all((1, 2))
     t1 = anatomy(subject)
     fig, axes = plt.subplots(len(RATIOS), len(maps), figsize=(svf.COL2, 8.2),
                              gridspec_kw=dict(wspace=0.03, hspace=0.04))
@@ -880,12 +887,9 @@ def fig_maps(grid_dir, fsl_dir, n, out, fold=0, run=0):
             draw_anatomy(axes[r, c], t1, voxels[here, 1:])
             im = draw_map(axes[r, c], voxels[here, 1:], m[here, r], lo, hi)
             if r == 0:
-                axes[r, c].set_title(text, color=colors[text], fontsize=8, fontweight='bold')
-        axes[r, 0].set_ylabel(f'{svf.label(key)} / tCr', fontsize=8)
+                axes[r, c].set_title(text)
+        axes[r, 0].set_ylabel(f'{svf.label(key)} / tCr')
         fig.colorbar(im, ax=axes[r].tolist(), fraction=0.02, pad=0.012, extend='both')
-    fig.text(0.125, 0.085, f'Held-out subject {subject}, run {run + 1}; networks trained on '
-             f'{svf.subjects(n)}. Voxels of 10 x 10 x 15 mm, interpolated for display, over the '
-             'T1-weighted image', ha='left', va='top', color=svf.REF_TEXT)
     svf.save(fig, out, f'chbh_maps_n{n}')
     plt.close(fig)
 
@@ -899,11 +903,12 @@ def fig_atlas(grid_dir, fsl_dir, n, out, variant='spatial', fold=0, run=0):
     plt = svf.paper_style()
     which = {k: EVERY[k] for k in ('NAA', 'NAAG', 'Glu', 'Gln', 'GPC', 'PCh',
                                    'GABA', 'Asp', 'Tau', 'PE', 'Lac', 'Scyllo')}
-    text, color = next((t, c) for v, t, c, _ in GRID_NETS if v == variant)
+    text = next(t for v, t, _, _ in GRID_NETS if v == variant)
     voxels, net = held_out(run_path(grid_dir, variant, n, fold), which)
-    maps = {FSL: fsl_ratios(voxels, fsl_dir, which)[:, run], (text, color): net[:, run]}
+    fsl = fsl_ratios(voxels, fsl_dir, which)
+    maps = {FSL[0]: fsl[:, run], text: net[:, run]}
     subject = voxels[:, 0].min()
-    here = (voxels[:, 0] == subject) & np.isfinite(maps[FSL]).all(1)
+    here = (voxels[:, 0] == subject) & np.isfinite(fsl).all((1, 2))
     t1 = anatomy(subject)
     per = len(which) // 2
     fig, axes = plt.subplots(6, per, figsize=(svf.COL2, 5.9),
@@ -911,14 +916,14 @@ def fig_atlas(grid_dir, fsl_dir, n, out, variant='spatial', fold=0, run=0):
                                               height_ratios=(1, 1, 0.6) * 2))
     for k, key in enumerate(which):
         block, c = 3 * (k // per), k % per
-        lo, hi = np.percentile(maps[FSL][here, k], [2, 98])
-        for r, (name, tone) in enumerate(maps):
+        lo, hi = np.percentile(maps[FSL[0]][here, k], [2, 98])
+        for r, name in enumerate(maps):
             ax = axes[block + r, c]
             draw_anatomy(ax, t1, voxels[here, 1:])
-            im = draw_map(ax, voxels[here, 1:], maps[name, tone][here, k], lo, hi)
+            im = draw_map(ax, voxels[here, 1:], maps[name][here, k], lo, hi)
             if c == 0:
-                ax.set_ylabel(name.replace(' ', '\n'), color=tone, fontsize=7.5, fontweight='bold')
-        axes[block, c].set_title(f'{svf.label(key)} / tCr', fontsize=8)
+                ax.set_ylabel(name.replace(' ', '\n'))
+        axes[block, c].set_title(f'{svf.label(key)} / tCr')
         axes[block + 2, c].axis('off')
         bar = fig.colorbar(im, ax=axes[block + 2, c], location='top', fraction=0.35, pad=0.0,
                            aspect=14, extend='both', ticks=[lo, hi])
@@ -926,9 +931,6 @@ def fig_atlas(grid_dir, fsl_dir, n, out, variant='spatial', fold=0, run=0):
         bar.ax.set_xticklabels([svf.num(lo), svf.num(hi)])
         for tick, side in zip(bar.ax.get_xticklabels(), ('left', 'right')):
             tick.set_ha(side)
-    fig.text(0.125, 0.1, f'Held-out subject {subject}, run {run + 1}; network trained on '
-             f'{svf.subjects(n)}. Voxels of 10 x 10 x 15 mm, interpolated for display, over the '
-             'T1-weighted image', ha='left', va='top', color=svf.REF_TEXT)
     svf.save(fig, out, f'chbh_atlas_n{n}')
     plt.close(fig)
 
@@ -954,15 +956,12 @@ def fig_spectra(grid_dir, fsl_dir, out, fold=0, run=0, window=svs.PPM_WINDOW):
         axes[0].plot(i + x, j + 0.44 - 0.86 * row[order], color='#FFD54F', lw=0.45)
         axes[0].add_patch(plt.Rectangle((i - 0.5, j - 0.5), 1, 1, fill=False, ec='white',
                                         lw=0.25, alpha=0.5))
-    axes[0].set_title(f'Magnitude spectra, {window[1]:g} to {window[0]:g} ppm', fontsize=7.5)
-    tnaa = fsl_ratios(voxels, fsl_dir)[:, run, 0]
-    ok = np.isfinite(tnaa)
+    axes[0].set_title(f'Magnitude spectra, {window[1]:g} to {window[0]:g} ppm')
+    fsl = fsl_ratios(voxels, fsl_dir)
+    tnaa, ok = fsl[:, run, 0], np.isfinite(fsl).all((1, 2))
     im = draw_map(axes[1], voxels[ok, 1:], tnaa[ok], *np.percentile(tnaa[ok], [2, 98]))
-    axes[1].set_title('tNAA / tCr, FSL-MRS', fontsize=7.5)
+    axes[1].set_title('tNAA / tCr, FSL-MRS')
     fig.colorbar(im, ax=axes.tolist(), fraction=0.02, pad=0.012, extend='both')
-    fig.text(0.125, 0.06, f'Subject {subject}, run {run + 1}: the {len(voxels)} voxels with an '
-             'NAA peak above the noise in every run; voxels of 10 x 10 x 15 mm', ha='left',
-             va='top', color=svf.REF_TEXT)
     svf.save(fig, out, 'chbh_spectra')
     plt.close(fig)
 
@@ -1001,7 +1000,7 @@ def fig_augmented(out, subject=1, run=0, voxel=(8, 8), seed=3):
         im = ax.imshow(spec.abs()[..., naa].amax(-1).numpy().T / top, cmap='magma', vmin=0, vmax=1)
         ax.add_patch(plt.Rectangle((voxel[0] - 0.5, voxel[1] - 0.5), 1, 1, fill=False,
                                    ec='white', lw=0.9))
-        ax.set_title(text, color=color, fontsize=8, fontweight='bold')
+        ax.set_title(text)
         ax.set_xticks([])
         ax.set_yticks([])
         for spine in ax.spines.values():
@@ -1013,15 +1012,11 @@ def fig_augmented(out, subject=1, run=0, voxel=(8, 8), seed=3):
         ax.set_yticks([])
         ax.spines['left'].set_visible(False)
         ax.set_xlabel('Chemical shift [ppm]')
-        ax.text(0.02, 0.95, f"Noise: {100 * noise[text] / noise['As acquired']:.0f} %",
-                transform=ax.transAxes, ha='left', va='top', color=color, fontsize=8)
+        ax.text(0.02, 0.95, f"Noise {100 * noise[text] / noise['As acquired']:.0f} %",
+                transform=ax.transAxes, ha='left', va='top')
     fig.colorbar(im, ax=axes[0].tolist(), fraction=0.02, pad=0.012, extend='max',
                  label='NAA peak height, relative')
-    fig.text(0.125, 0.0, f'Subject {subject}, run {run + 1}: one draw of the shift, rotation, '
-             'zoom and shear. Below: the marked voxel. Noise: the standard deviation of the '
-             f'spectra\nbelow {PPM_NOISE:g} ppm, median over the voxels, against the scan as '
-             'acquired', ha='left', va='top', color=svf.REF_TEXT)
-    svf.save(fig, out, 'chbh_transforms')
+    svf.save(fig, f'{out}/gallery', 'interpolation')
     plt.close(fig)
 
 
@@ -1041,7 +1036,7 @@ def fig_repeatability(grid_dir, fsl_dir, n, out, variant='spatial'):
     fig, axes = plt.subplots(2, len(RATIOS), figsize=(svf.COL2, 3.1),
                              gridspec_kw=dict(wspace=0.32, hspace=0.1))
     for row, (name, c, folds_) in enumerate(((FSL[0], FSL[1], fsl),
-                                             (f'Network, {text.lower()}', color, net))):
+                                             (text, color, net))):
         for col, key in enumerate(RATIOS):
             ax, v = axes[row, col], np.concatenate(folds_)[..., col]
             lo, hi = np.percentile(np.concatenate(fsl + net)[..., col], [0.5, 99.5])
@@ -1049,19 +1044,15 @@ def fig_repeatability(grid_dir, fsl_dir, n, out, variant='spatial'):
             ax.scatter(v[:, 0], v[:, 1], s=2.2, color=c, alpha=0.45, linewidths=0, zorder=2,
                        rasterized=True)
             icc = np.mean([scores(f)[f'icc_{key}'] for f in folds_])
-            ax.text(0.05, 0.95, f'ICC {icc:.2f}', transform=ax.transAxes, ha='left', va='top',
-                    color=c)
+            ax.text(0.05, 0.95, f'ICC {icc:.2f}', transform=ax.transAxes, ha='left', va='top')
             ax.set_xlim(lo, hi)
             ax.set_ylim(lo, hi)
             ax.set_aspect('equal')
             ax.tick_params(labelbottom=row == 1)
             if row == 0:
-                ax.set_title(f'{svf.label(key)} / tCr', fontsize=7.5)
-        axes[row, 0].set_ylabel(f'{name}\nrun 2', color=c)
+                ax.set_title(f'{svf.label(key)} / tCr')
+        axes[row, 0].set_ylabel(f'{name}\nrun 2')
     fig.supxlabel('Run 1', y=0.02, fontsize=7.5)
-    fig.text(0.9, -0.02, f'Held-out voxels of all folds; network trained on {svf.subjects(n)}; '
-             'ICC over the three runs, mean over the folds', ha='right', va='top',
-             color=svf.REF_TEXT)
     svf.save(fig, out, f'chbh_repeatability_n{n}')
     plt.close(fig)
 
@@ -1089,19 +1080,16 @@ def fig_agreement(grid_dir, fsl_dir, n, out):
                        rasterized=True)
             bias = f'{round(100 * (y - x).mean() / x.mean()):+d} %'.replace('-', '−')
             ax.text(0.05, 0.95, f'r {svf.num(np.corrcoef(x, y)[0, 1])}\n{bias}',
-                    transform=ax.transAxes, ha='left', va='top', color=color, linespacing=1.1,
+                    transform=ax.transAxes, ha='left', va='top', linespacing=1.1,
                     bbox=dict(facecolor='white', alpha=0.75, edgecolor='none', pad=1.0))
             ax.set_xlim(lo, hi)
             ax.set_ylim(lo, hi)
             ax.set_aspect('equal')
             ax.tick_params(labelbottom=row == len(GRID_NETS) - 1)
             if row == 0:
-                ax.set_title(f'{svf.label(key)} / tCr', fontsize=7.5)
-        axes[row, 0].set_ylabel(text.replace(' ', '\n', 1), color=color)
+                ax.set_title(f'{svf.label(key)} / tCr')
+        axes[row, 0].set_ylabel(text.replace(' ', '\n', 1))
     fig.supxlabel('FSL-MRS', y=0.03, fontsize=7.5)
-    fig.text(0.9, 0.0, f'Held-out voxels of all folds and runs; networks trained on '
-             f'{svf.subjects(n)}; r and the mean difference to FSL-MRS', ha='right', va='top',
-             color=svf.REF_TEXT)
     svf.save(fig, out, f'chbh_agreement_n{n}')
     plt.close(fig)
 
@@ -1133,11 +1121,339 @@ def fig_metabolites(grid_dir, fsl_dir, n, out):
     ax.set_ylim(-0.5, len(order) - 0.5)
     ax.set_xlabel('Repeatability of the ratio to tCr, ICC')
     svf.grid(ax, 'x')
-    ax.legend(loc='lower left', ncol=2, bbox_to_anchor=(-0.02, 1.0), handletextpad=0.2,
-              columnspacing=1.0)
-    ax.text(1.0, -0.115, f'Networks trained on {svf.subjects(n)}; mean ± standard error over '
-            'the folds', transform=ax.transAxes, ha='right', va='top', color=svf.REF_TEXT)
+    ax.legend(loc='upper left')
     svf.save(fig, out, f'chbh_metabolites_n{n}')
+    plt.close(fig)
+
+
+#: the grid's sub-voxel shift alone (its 'shift' variant, which also takes the flips out)
+SHIFT = dict(SPATIAL['spatial_augmentations'], max_z_angle_deg=0.0, zoom_min=1.0, zoom_max=1.0,
+             shear_max=0.0)
+#: the gallery's rows, each transform alone at *s* times its largest size in the grid:
+#: (name, the transform's entries, its size as the panel names it)
+GALLERY = (
+    ('Sub-voxel shift', lambda s: dict(do_translate=True, tx=0.05 * s),
+     lambda s: f'{0.4 * s:g} voxels'),
+    ('Rotation', lambda s: dict(do_z_rot=True, z_angle_deg=15.0 * s), lambda s: f'{15 * s:g}°'),
+    ('Zoom', lambda s: dict(do_zoom=True, zoom_xyz=(1 / (1 + 0.1 * s),) * 2 + (1.0,)),
+     lambda s: f'{1 + 0.1 * s:g}×'),
+    ('Shear', lambda s: dict(do_shear=True, shear_xy=(0.05 * s, 0.0)), lambda s: f'{0.05 * s:g}'))
+STRENGTHS = (('Weak', 0.5), ('Medium', 1.0), ('Strong', 2.0))
+SUBJECT_COLORS = ('#332288', '#88CCEE', '#44AA99', '#117733', '#999933', '#DDCC77', '#CC6677',
+                  '#882255')
+
+
+def warp(fid, entries, interpolation='sinc'):
+    """A scan (X, Y, T) after one transform, *entries* being what it sets in an idle draw."""
+    from augmentrum.augmentation.spatial_augmentations import SpatialAugmentations
+
+    aug = SpatialAugmentations(dim=3, prob=0.0, interpolation=interpolation, allow_rot90=False)
+    spec = dict(aug.sample_augmentations(1)[0], **entries)
+    return aug.apply(fid[None, :, :, None, :], aug_spec_list=[spec])[0][0, :, :, 0]
+
+
+def draws(fid, ranges, count, seed=0, scale=1.0):
+    """*count* draws of a scan (X, Y, T) through the grid's transforms *ranges*, their sizes
+    times *scale*; "SHIFT" without the flips the module draws, as its runs train."""
+    from augmentrum.augmentation.spatial_augmentations import SpatialAugmentations
+
+    flips = {} if ranges is not SHIFT else dict(do_flip=False, flip_x=False, flip_y=False,
+                                                flip_z=False)
+    ranges = dict(ranges, translation_frac=scale * ranges['translation_frac'],
+                  max_z_angle_deg=scale * ranges['max_z_angle_deg'],
+                  zoom_min=1 + scale * (ranges['zoom_min'] - 1),
+                  zoom_max=1 + scale * (ranges['zoom_max'] - 1),
+                  shear_max=scale * ranges['shear_max'])
+    aug, rng = SpatialAugmentations(**ranges), np.random.default_rng(seed)
+    return [aug.apply(fid[None, :, :, None, :], aug_spec_list=[
+                dict(aug.sample_augmentations(1, rng=rng)[0], **flips)])[0][0, :, :, 0]
+            for _ in range(count)]
+
+
+def strong(fid, ppm):
+    """The voxels (..., X, Y) of scans (..., X, Y, T) with an NAA peak above the noise, as the
+    training keeps them."""
+    spec = torch.fft.fft(fid, dim=-1).abs()
+    naa, quiet = (ppm > svs.PPM_NAA[0]) & (ppm < svs.PPM_NAA[1]), ppm < PPM_NOISE
+    return (spec[..., naa].amax(-1) > SNR_MIN * spec[..., quiet].std(-1)).numpy()
+
+
+def features(fid, ppm):
+    """Voxel FIDs (V, T) as the embedding reads them: the magnitude spectrum in the fit window
+    over its norm."""
+    band = (ppm >= svs.PPM_WINDOW[0]) & (ppm <= svs.PPM_WINDOW[1])
+    spec = torch.fft.fft(fid, dim=-1).abs().numpy()[:, band]
+    return spec / np.linalg.norm(spec, axis=1, keepdims=True)
+
+
+def embed(x, perplexity=30):
+    from sklearn.manifold import TSNE
+
+    return TSNE(perplexity=perplexity, init='pca', random_state=0).fit_transform(x)
+
+
+def cloud(ax, xy, color, label, measured=False, **kw):
+    """Spectra in the embedding: augmented draws filled in their colour, measured voxels as
+    rings on top."""
+    kw = dict(dict(s=13 if measured else 8, facecolor='none' if measured else color,
+                   edgecolor=svf.INK, linewidths=0.7 if measured else 0.25,
+                   zorder=3 if measured else 2, label=label, rasterized=True), **kw)
+    return ax.scatter(*xy.T, **kw)
+
+
+def embedding_axes(axes):
+    for ax in np.ravel(axes):
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.set_box_aspect(1)
+        for spine in ax.spines.values():
+            spine.set_visible(True)
+        ax.set_xlabel('t-SNE 1')
+    np.ravel(axes)[0].set_ylabel('t-SNE 2')
+
+
+def fig_gallery(out, subject=1, run=0, voxel=(8, 8)):
+    """
+    Each of the grid's transforms alone and all four together at half, once and twice their
+    largest size in the grid: the NAA peak's height in every voxel and, beside the maps, the
+    spectrum of *voxel* as acquired and at the three sizes, stacked in the columns' order.
+    """
+    plt = svf.paper_style()
+    fid = scan_grid(subject)[run]
+    ppm = load_basis().ppm
+    naa = (ppm > svs.PPM_NAA[0]) & (ppm < svs.PPM_NAA[1])
+    shown = np.flatnonzero((ppm >= svs.PPM_WINDOW[0]) & (ppm <= svs.PPM_WINDOW[1]))
+    shown = shown[np.argsort(ppm[shown])]
+    height = lambda f: torch.fft.fft(f, dim=-1).abs()[..., naa].amax(-1).numpy()
+    top = np.quantile(height(fid), 0.99)
+    rows = GALLERY + (('All four', lambda s: {k: v for _, entries, _ in GALLERY
+                                              for k, v in entries(s).items()}, None),)
+    names = ('As acquired',) + tuple(text for text, _ in STRENGTHS)
+    fig, axes = plt.subplots(len(rows), 5, figsize=(svf.COL2, 1.22 * len(rows)),
+                             gridspec_kw=dict(wspace=0.05, hspace=0.08,
+                                              width_ratios=(1, 1, 1, 1, 2.2)))
+    for r, (name, entries, size) in enumerate(rows):
+        scans = [fid] + [warp(fid, entries(s)) for _, s in STRENGTHS]
+        for c, scan in enumerate(scans):
+            ax = axes[r, c]
+            im = ax.imshow(height(scan).T / top, cmap='magma', vmin=0, vmax=1)
+            ax.add_patch(plt.Rectangle((voxel[0] - 0.5, voxel[1] - 0.5), 1, 1, fill=False,
+                                       ec='white', lw=0.8))
+            ax.set_xticks([])
+            ax.set_yticks([])
+            for spine in ax.spines.values():
+                spine.set_visible(False)
+            if r == 0:
+                ax.set_title(names[c])
+            if c and size:
+                ax.text(0.04, 0.04, size(STRENGTHS[c - 1][1]), transform=ax.transAxes,
+                        color='white')
+        axes[r, 0].set_ylabel(name)
+        ax = axes[r, 4]
+        peak = float(torch.fft.fft(fid[voxel], dim=-1).abs()[shown].max())
+        for k, scan in enumerate(scans):
+            ax.plot(ppm[shown], 0.5 * k + torch.fft.fft(scan[voxel], dim=-1).abs().numpy()[shown]
+                    / peak, color=svf.AUGMENTRUM if k else svf.NONE_COLOR, lw=0.8)
+            if r == 0:
+                ax.text(0.55, 0.5 * k + 0.14, names[k], ha='right', va='bottom')
+        ax.set_xlim(svs.PPM_WINDOW[1], svs.PPM_WINDOW[0])
+        ax.set_ylim(-0.05, 2.7)
+        ax.set_yticks([])
+        ax.spines['left'].set_visible(False)
+        ax.tick_params(labelbottom=r == len(rows) - 1)
+    axes[0, 4].set_title('Marked voxel')
+    axes[-1, 4].set_xlabel('Chemical shift [ppm]')
+    lo, hi = axes[-1, 0].get_position(), axes[-1, 3].get_position()
+    fig.colorbar(im, cax=fig.add_axes([lo.x0, lo.y0 - 0.03, hi.x1 - lo.x0, 0.012]),
+                 orientation='horizontal', label='NAA peak height, relative')
+    svf.save(fig, f'{out}/gallery', 'transforms')
+    plt.close(fig)
+
+
+def fig_noise(out, subject=1, run=0):
+    """
+    The noise a transform keeps, sinc against linear interpolation: the spectra's standard
+    deviation below "PPM_NOISE" (median over the voxels) against the scan's as acquired, over
+    the size of a shift and of a rotation; dotted, the largest size in the grid.
+    """
+    plt = svf.paper_style()
+    fid = scan_grid(subject)[run]
+    quiet = load_basis().ppm < PPM_NOISE
+    noise = lambda f: float(torch.fft.fft(f, dim=-1)[..., quiet].real.std(-1).median())
+    sweeps = (('Shift [voxels]', np.linspace(0, 1, 21), 0.4,
+               lambda v: dict(do_translate=True, tx=v / 8)),
+              ('Rotation [°]', np.linspace(0, 30, 16), 15.0,
+               lambda v: dict(do_z_rot=True, z_angle_deg=v)))
+    fig, axes = plt.subplots(1, 2, figsize=(svf.COL2, 2.4), sharey=True,
+                             gridspec_kw=dict(wspace=0.08))
+    for ax, (xlabel, sizes, largest, entries) in zip(axes, sweeps):
+        for text, interpolation, color, marker in (('Sinc interpolation', 'sinc', svf.AUGMENTRUM, 'o'),
+                                                   ('Linear interpolation', 'linear', FSL[1], 's')):
+            ax.plot(sizes, [100 * noise(warp(fid, entries(v), interpolation)) / noise(fid)
+                            for v in sizes], '-', marker=marker, color=color, ms=3, lw=1.2,
+                    mec='white', mew=0.4, label=text)
+        ax.axvline(largest, color=svf.INK_LIGHT, lw=0.9, ls=':', label="Grid's largest")
+        ax.set_xlabel(xlabel)
+        svf.grid(ax, 'y')
+    axes[0].set_ylabel('Noise kept [%]')
+    axes[0].set_ylim(0, 108)
+    axes[1].legend(loc='lower right')
+    svf.save(fig, f'{out}/gallery', 'interpolation_noise')
+    plt.close(fig)
+
+
+def scan_voxels(subject, ppm, runs=RUNS):
+    """A subject's voxels with an NAA peak above the noise in every run: their FIDs (V, runs, T)
+    and grid positions (V, 2)."""
+    fid = scan_grid(subject)
+    ok = strong(fid, ppm).all(0)
+    return fid[:, ok].transpose(0, 1)[:, [r - 1 for r in runs]], np.argwhere(ok)
+
+
+def drawn(fid, ppm, ranges, count, seed=0, scale=1.0):
+    """The usable voxels' features of *count* draws of a scan (X, Y, T)."""
+    return np.concatenate([features(d[strong(d, ppm)], ppm)
+                           for d in draws(fid, ranges, count, seed, scale)])
+
+
+def fig_tsne_augmented(out, subject=1, run=0, count=4):
+    """One scan's voxel spectra and *count* draws of it through each of the grid's two
+    augmentations, in one embedding."""
+    plt = svf.paper_style()
+    ppm = load_basis().ppm
+    fid = scan_grid(subject)[run]
+    sets = [features(fid[strong(fid, ppm)], ppm)] + [
+        drawn(fid, ppm, ranges, count) for ranges in (SHIFT, SPATIAL['spatial_augmentations'])]
+    xy = np.split(embed(np.concatenate(sets)), np.cumsum([len(x) for x in sets])[:-1])
+    fig, axes = plt.subplots(1, 2, figsize=(svf.COL2, 3.3), sharex=True, sharey=True,
+                             gridspec_kw=dict(wspace=0.04))
+    for ax, points, (_, text, color, _) in zip(axes, xy[1:], GRID_NETS[1:]):
+        cloud(ax, points, color, 'Augmented')
+        cloud(ax, xy[0], None, 'Unaugmented', measured=True)
+        ax.set_title(text)
+    embedding_axes(axes)
+    legend_above(fig, [plt.Line2D([], [], ls='none', marker='o', ms=3.4, mfc='none', mec=svf.INK,
+                                  mew=0.7, label='Unaugmented')]
+                 + [plt.Line2D([], [], ls='none', marker='o', ms=3, mfc=color, mec=svf.INK,
+                               mew=0.25, label=text) for _, text, color, _ in GRID_NETS[1:]],
+                 pad=0.07)
+    svf.save(fig, f'{out}/tsne', 'augmented')
+    plt.close(fig)
+
+
+def fig_tsne_scans(fsl_dir, out):
+    """Every subject's voxel spectra of all runs in one embedding: by subject and by run
+    ('subjects'), and by where and what the voxel is ('position': its distance from the grid's
+    centre and FSL-MRS' tNAA and tCho ratios)."""
+    plt = svf.paper_style()
+    ppm = load_basis().ppm
+    x, voxels = [], []
+    for subject in range(1, len(SUBJECTS) + 1):
+        fid, where = scan_voxels(subject, ppm)
+        for r in range(len(RUNS)):
+            x.append(features(fid[:, r], ppm))
+            voxels.append(np.column_stack([np.full(len(where), subject), where,
+                                           np.full(len(where), r)]))
+    xy, voxels = embed(np.concatenate(x)), np.concatenate(voxels)
+    order = np.random.default_rng(0).permutation(len(xy))
+    fig, axes = plt.subplots(1, 2, figsize=(svf.COL2, 3.5), sharex=True, sharey=True,
+                             gridspec_kw=dict(wspace=0.04))
+    for ax, column, title, colors in ((axes[0], 0, 'Subject', SUBJECT_COLORS),
+                                      (axes[1], 3, 'Run', (svf.NONE_COLOR, svf.BEST_SINGLE_COLOR,
+                                                           svf.AUGMENTRUM))):
+        values = np.unique(voxels[:, column])
+        cloud(ax, xy[order], np.array(colors)[np.searchsorted(values, voxels[order, column])],
+              None)
+        ax.legend(handles=[plt.Line2D([], [], ls='none', marker='o', ms=4, mfc=c, mec=svf.INK,
+                                      mew=0.3, label=str(v + (column == 3)))
+                           for v, c in zip(values, colors)], title=title, loc='lower center',
+                  bbox_to_anchor=(0.5, 1.01), ncol=len(values), handletextpad=0.1)
+    embedding_axes(axes)
+    svf.save(fig, f'{out}/tsne', 'subjects')
+    plt.close(fig)
+
+    ratios = fsl_ratios(voxels[:, :3], fsl_dir)[np.arange(len(voxels)), voxels[:, 3]]
+    shades = (('Distance from the centre [voxels]', np.hypot(*(voxels[:, 1:3] - 7.5).T)),
+              ('tNAA / tCr, FSL-MRS', ratios[:, 0]), ('tCho / tCr, FSL-MRS', ratios[:, 1]))
+    fig, axes = plt.subplots(1, 3, figsize=(svf.COL2, 2.9), sharex=True, sharey=True,
+                             gridspec_kw=dict(wspace=0.04))
+    for ax, (label, value) in zip(axes, shades):
+        ok = order[np.isfinite(value[order])]
+        lo, hi = np.percentile(value[ok], [2, 98])
+        points = cloud(ax, xy[ok], None, None, facecolor=None, c=value[ok], cmap='magma', vmin=lo,
+                       vmax=hi)
+        fig.colorbar(points, ax=ax, location='top', fraction=0.04, pad=0.02, aspect=30,
+                     label=label)
+    embedding_axes(axes)
+    svf.save(fig, f'{out}/tsne', 'position')
+    plt.close(fig)
+
+
+def fig_tsne_coverage(out, fold=0, count=2):
+    """The one training subject's voxel spectra of fold *fold* and the held-out subjects' in one
+    embedding, without and with *count* draws of every training scan through the spatial
+    transforms."""
+    plt = svf.paper_style()
+    ppm = load_basis().ppm
+    train, held = fold_subjects(fold)
+    fid = scan_grid(int(train[0][-2:]))
+    sets = [np.concatenate([features(run[strong(run, ppm)], ppm) for run in fid]),
+            np.concatenate([drawn(run, ppm, SPATIAL['spatial_augmentations'], count, seed)
+                            for seed, run in enumerate(fid)]),
+            np.concatenate([features(scan_voxels(int(s[-2:]), ppm)[0].flatten(0, 1), ppm)
+                            for s in held])]
+    train_xy, drawn_xy, held_xy = np.split(embed(np.concatenate(sets)),
+                                           np.cumsum([len(x) for x in sets])[:-1])
+    fig, axes = plt.subplots(1, 2, figsize=(svf.COL2, 3.3), sharex=True, sharey=True,
+                             gridspec_kw=dict(wspace=0.04))
+    for ax, (_, text, color, _) in zip(axes, (GRID_NETS[0], GRID_NETS[2])):
+        cloud(ax, held_xy, '#DDDDDD', 'Held-out subjects', zorder=1)
+        if ax is axes[1]:
+            cloud(ax, drawn_xy, color, 'Augmented')
+        cloud(ax, train_xy, None, 'Training subject', measured=True)
+        ax.set_title(text)
+    embedding_axes(axes)
+    legend_above(fig, axes[1].get_legend_handles_labels()[0], pad=0.07)
+    svf.save(fig, f'{out}/tsne', 'coverage')
+    plt.close(fig)
+
+
+def fig_tsne_sweeps(out, subject=1, run=0, count=4):
+    """One scan's voxel spectra and *count* draws through the spatial transforms: the embedding
+    at four perplexities ('perplexity'), and with the transforms at half, once and twice their
+    sizes in the grid ('strength')."""
+    plt = svf.paper_style()
+    ppm = load_basis().ppm
+    fid = scan_grid(subject)[run]
+    measured = features(fid[strong(fid, ppm)], ppm)
+    color = svf.AUGMENTRUM
+
+    augmented = drawn(fid, ppm, SPATIAL['spatial_augmentations'], count)
+    perplexities = (5, 10, 30, 50)
+    fig, axes = plt.subplots(1, len(perplexities), figsize=(svf.COL2, 2.0),
+                             gridspec_kw=dict(wspace=0.06))
+    for ax, perplexity in zip(axes, perplexities):
+        xy = embed(np.concatenate([measured, augmented]), perplexity)
+        cloud(ax, xy[len(measured):], color, 'Augmented', s=5)
+        cloud(ax, xy[:len(measured)], None, 'Unaugmented', measured=True, s=8)
+        ax.set_title(f'Perplexity {perplexity}')
+    embedding_axes(axes)
+    legend_above(fig, axes[0].get_legend_handles_labels()[0][::-1], pad=0.12)
+    svf.save(fig, f'{out}/tsne', 'perplexity')
+    plt.close(fig)
+
+    sets = [measured] + [drawn(fid, ppm, SPATIAL['spatial_augmentations'], count, scale=s)
+                         for _, s in STRENGTHS]
+    xy = np.split(embed(np.concatenate(sets)), np.cumsum([len(x) for x in sets])[:-1])
+    fig, axes = plt.subplots(1, len(STRENGTHS), figsize=(svf.COL2, 2.6), sharex=True,
+                             sharey=True, gridspec_kw=dict(wspace=0.04))
+    for ax, points, (text, _) in zip(axes, xy[1:], STRENGTHS):
+        cloud(ax, points, color, 'Augmented')
+        cloud(ax, xy[0], None, 'Unaugmented', measured=True)
+        ax.set_title(text)
+    embedding_axes(axes)
+    legend_above(fig, axes[0].get_legend_handles_labels()[0][::-1], pad=0.09)
+    svf.save(fig, f'{out}/tsne', 'strength')
     plt.close(fig)
 
 
@@ -1157,6 +1473,12 @@ def figures(args):
     fig_repeatability(args.grid, args.fsl_dir, 6, args.out)
     fig_agreement(args.grid, args.fsl_dir, 6, args.out)
     fig_metabolites(args.grid, args.fsl_dir, 6, args.out)
+    fig_gallery(args.out)
+    fig_noise(args.out)
+    fig_tsne_augmented(args.out)
+    fig_tsne_scans(args.fsl_dir, args.out)
+    fig_tsne_coverage(args.out)
+    fig_tsne_sweeps(args.out)
 
 
 #**********#
