@@ -603,7 +603,7 @@ def side_labels(ax, items, x, gap, x_from=None):
 
 
 def family_panels(R, draw, xlabel, ylabel, name, label_x, band=None, xlog=False, ylim=None,
-                  xlim=None, xticks=None, label_from=None, *, groups):
+                  xlim=None, xticks=None, label_from=None, xticklabels=None, *, groups):
     """
     One panel per module family, every condition in it, labelled at the line ends:
     draw(ax, cond, colour, marker) -> the line's last y, for no augmentation (grey) and each
@@ -625,7 +625,7 @@ def family_panels(R, draw, xlabel, ylabel, name, label_x, band=None, xlog=False,
     if xlim is not None:
         flat[0].set_xlim(xlim)
     if xticks is not None:
-        flat[0].set_xticks(xticks)
+        flat[0].set_xticks(xticks, xticklabels)
     labels = []
     for ax, (family, members) in zip(flat, groups):
         if band is not None:
