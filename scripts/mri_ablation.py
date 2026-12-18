@@ -602,23 +602,53 @@ NETS = (('none', 'No augmentation', svf.NONE_COLOR, 'o'),
         ('mraugment', 'MRAugment', '#EE7733', 's'),
         ('mraugment-sinc', 'MRAugment, sinc', svf.BEST_SINGLE_COLOR, 'D'),
         ('augmentrum', 'Augmentrum', svf.AUGMENTRUM, '^'))
+#: the main figures' conditions; the comparison's (the folder comparison) are all of "NETS"
+MAIN = (NETS[0], NETS[3])
 NAMES = {'varnet': 'Unrolled network', 'unet': 'U-Net'}
 CONTRASTS = (('T101', 'T1w'), ('T201', 'T2w'), ('FLAIR01', 'FLAIR'))
 SCORES = ('ssim', 'psnr', 'nmse')
-AUGMENTED = NETS[1:]
 CELLS = [(model, acceleration) for model in MODELS for acceleration in CENTRE]
-#: the second ablation's conditions beside the grid's: (condition, label, colour)
-RANGES = (NETS[1][:3], NETS[3][:3],
+#: the second ablation's conditions: (condition, label, colour); the comparison's ladder of
+#: ranges starts with MRAugment
+RANGES = (NETS[3][:3],
           ('augmentrum-x2', 'Augmentrum, ranges ×2', svf.AUGMENTRUM),
           ('augmentrum-x4', 'Augmentrum, ranges ×4', svf.AUGMENTRUM),
-          ('augmentrum-wide', "Augmentrum, MRAugment's ranges", svf.AUGMENTRUM))
+          ('augmentrum-wide', 'Augmentrum, wide ranges', svf.AUGMENTRUM))
 SINGLE = (NETS[1][:3], NETS[2][:3]) + tuple(
     (f'only-{kind}', f'{text} alone', svf.BEST_SINGLE_COLOR) for kind, text in (
         ('flips', 'Flips'), ('quarters', 'Quarter turns'), ('translation', 'Translation'),
         ('rotation', 'Rotation'), ('zoom', 'Scaling'), ('shear', 'Shearing')))
+#: how a moved image is read: (label, colour, marker, by sinc interpolation), and the same named
+#: by the tool for the comparison
+READINGS = (('Bilinear', '#CC6677', 's', False), ('Sinc', svf.AUGMENTRUM, '^', True))
+TOOL_READINGS = (('MRAugment: bilinear', NETS[1][2], 's', False),
+                 ('Augmentrum: sinc', svf.AUGMENTRUM, '^', True))
 #: no transform, as "draw" writes one
 STILL = dict(fliph=False, flipv=False, quarters=0, shift=[0.0, 0.0], angle=0.0, shear=[0.0, 0.0],
              scale=1.0)
+#: the slice the image figures show, of 18 from the top of the head: the lateral ventricles,
+#: where the three contrasts differ most
+SLICE = 6
+#: the gallery's transforms at the sizes of Augmentrum's recipe, of twice and of four times them
+#: (weak, medium, strong): (name, the module's spec and its label at each size)
+LADDER = [RECIPES[c] for c in ('augmentrum', 'augmentrum-x2', 'augmentrum-x4')]
+GALLERY = (
+    ('Shift', [(dict(do_translate=True, tx=r['translation_frac'], ty=r['translation_frac']),
+                f"{50 * r['translation_frac']:g} %") for r in LADDER]),
+    ('Rotation', [(dict(do_z_rot=True, z_angle_deg=r['max_z_angle_deg']),
+                   f"{r['max_z_angle_deg']:g}°") for r in LADDER]),
+    ('Zoom', [(dict(do_zoom=True, zoom_xyz=(r['zoom_min'], r['zoom_min'], 1.0)),
+               f"{1 / r['zoom_min']:.2f}×") for r in LADDER]),
+    ('Zoom\nper axis', [(dict(do_anisotropic=True, zoom_xyz=(r['zoom_min'], r['zoom_max'], 1.0)),
+                         f"{1 / r['zoom_min']:.2f}× and {1 / r['zoom_max']:.2f}×")
+                        for r in LADDER]),
+    ('Shear', [(dict(do_shear=True, shear_xy=(r['shear_max'], 0.0)), f"{r['shear_max']:g}")
+               for r in LADDER]))
+TURNS = (
+    ('Flip', [(dict(do_flip=True, flip_y=True), 'Left to right'),
+              (dict(do_flip=True, flip_x=True), 'Top to bottom'),
+              (dict(do_flip=True, flip_x=True, flip_y=True), 'Both')]),
+    ('Quarter\nturns', [(dict(do_rot90=True, k_rot90=k), f'{90 * k}°') for k in (1, 2, 3)]))
 
 
 def example(data_dir, contrast, split='val', subject=None):
@@ -636,61 +666,98 @@ def show(ax, image, vmax, vmin=0, cmap='gray'):
         spine.set_visible(False)
 
 
-def fig_conditions(data_dir, out, seed=3):
+def note(ax, text, corner='top'):
+    """A panel's value, white in its right corner."""
+    ax.text(0.96, 0.95 if corner == 'top' else 0.05, text, transform=ax.transAxes, ha='right',
+            va=corner, color='white', fontsize=7,
+            bbox=dict(fc='black', ec='none', alpha=0.45, pad=1.5))
+
+
+def legend_row(fig, ax, y=0.93):
+    """One legend for all panels: the entries of *ax* in a centred row above them."""
+    handles, labels = ax.get_legend_handles_labels()
+    fig.legend(handles, labels, loc='lower center', bbox_to_anchor=(0.5, y), ncol=len(labels))
+
+
+def named_or_legend(fig, ax, label, conditions):
+    """An axis label for the change the *conditions* make: with several, the legend row names
+    them; a single one is named in the label."""
+    if len(conditions) > 1:
+        legend_row(fig, ax)
+        return label
+    return f'{conditions[0][1]}: {label[0].lower()}{label[1:]}'
+
+
+def moved(spatial, images, spec):
+    """Coil images (n, coils, H, W) under one transform of Augmentrum's module, the entries
+    *spec* of what it samples."""
+    spec = dict(spatial.sample_augmentations(1)[0], **spec)
+    return spatial.apply(images.permute(0, 2, 3, 1), aug_spec_list=[spec] * len(images)
+                         )[0].permute(0, 3, 1, 2).to(images.dtype)
+
+
+def turned(image, angle, sinc):
+    """A slice's coil images rotated by *angle* degrees, read by bilinear or sinc interpolation."""
+    return transform(image, dict(STILL, angle=angle),
+                     SpatialAugmentations(**SINC) if sinc else None)
+
+
+def noise_kept(angle, sinc, size=128):
+    """The share of its standard deviation an image of white noise keeps under a rotation by
+    *angle* degrees (the middle half of *size* pixels), in per cent."""
+    noise = torch.randn(4, size, size, dtype=torch.complex64, generator=torch.manual_seed(0))
+    middle = (..., slice(size // 4, -size // 4), slice(size // 4, -size // 4))
+    return 100 * float(turned(noise, angle, sinc)[middle].std() / noise[middle].std())
+
+
+def fig_conditions(data_dir, out, nets, seed=3):
     """
     What each condition trains on: a slice per contrast as scanned and under one draw of every
     augmented condition at its full strength. MRAugment and its sinc reading share the draw.
     """
     plt = svf.paper_style()
-    fig, axes = plt.subplots(len(CONTRASTS), len(NETS), figsize=(svf.COL2, 0.76 * svf.COL2),
+    fig, axes = plt.subplots(len(CONTRASTS), len(nets), figsize=(svf.COL2, 0.76 * svf.COL2),
                              gridspec_kw=dict(wspace=0.03, hspace=0.03))
     for row, (contrast, text) in enumerate(CONTRASTS):
         _, k, _ = example(data_dir, contrast)
-        images = ifft2c(k[len(k) // 2][None])
+        images = ifft2c(k[SLICE][None])
         vmax = float(rss(images).quantile(0.999))
-        for ax, (condition, label, color, _) in zip(axes[row], NETS):
+        for ax, (condition, label, _, _) in zip(axes[row], nets):
             augment = augmenter(condition, 1, np.random.default_rng([seed, row]))
             show(ax, rss(augment(images, 1))[0], vmax)
             if row == 0:
-                ax.set_title(label, color=color, fontweight='bold', fontsize=7.5, pad=3)
+                ax.set_title(label)
         axes[row, 0].set_ylabel(text)
-    svf.save(fig, f'{out}/showcase', 'conditions')
+    svf.save(fig, out, 'conditions')
     plt.close(fig)
 
 
-def fig_interpolation(data_dir, out, angle=7.0, patch=(104, 150, 40), air=24):
+def fig_interpolation(data_dir, out, readings, angle=7.0, patch=(96, 108, 40)):
     """
-    One rotation by *angle* degrees read two ways: a slice as scanned, under MRAugment's bilinear
-    reading and under Augmentrum's sinc reading, each with the *patch* (row, column, size)
-    enlarged below; under each the noise's standard deviation in the air of the image's four
-    corners (*air* pixels wide, real part, every coil) against the scan's.
+    One rotation by *angle* degrees read two ways: a slice as scanned and under each of
+    *readings*, each with the *patch* (row, column, size) enlarged below and, under it, the share
+    of white noise the reading keeps.
     """
     plt = svf.paper_style()
     _, k, _ = example(data_dir, CONTRASTS[0][0])
-    image = ifft2c(k[len(k) // 2])
-    t = dict(STILL, angle=angle)
-    panels = (('As scanned', svf.NONE_COLOR, image),
-              ('MRAugment: bilinear', NETS[1][2], transform(image, t)),
-              ('Augmentrum: sinc', NETS[3][2], transform(image, t, SpatialAugmentations(**SINC))))
-    corners = [(slice(None), rows, cols) for rows in (slice(air), slice(-air, None))
-               for cols in (slice(air), slice(-air, None))]
-    noise = lambda im: float(torch.cat([im.real[c].flatten() for c in corners]).std())
+    image = ifft2c(k[SLICE])
+    panels = [('As scanned', image, 100.0)] + [
+        (text, turned(image, angle, sinc), noise_kept(angle, sinc))
+        for text, _, _, sinc in readings]
     vmax = float(rss(image[None]).quantile(0.999))
     r, c, size = patch
     fig, axes = plt.subplots(2, len(panels), figsize=(0.78 * svf.COL2, 0.55 * svf.COL2),
                              gridspec_kw=dict(wspace=0.04, hspace=0.04))
-    for col, (text, color, im) in enumerate(panels):
+    for col, (text, im, kept) in enumerate(panels):
         picture = rss(im[None])[0]
         show(axes[0, col], picture, vmax)
         axes[0, col].add_patch(plt.Rectangle((c, r), size, size, fill=False, ec='white', lw=0.7))
-        axes[0, col].set_title(text, color=color, fontweight='bold', fontsize=7.5, pad=3)
+        axes[0, col].set_title(text)
         show(axes[1, col], picture[r:r + size, c:c + size], vmax)
-        axes[1, col].set_xlabel(f'Noise in air: {100 * noise(im) / noise(image):.0f} %',
-                                color=color)
-    fig.text(0.5, 0.02, f'Rotated by {angle:g}°. Noise in air: the standard deviation in the '
-             'four corners, against the scan as acquired', ha='center', va='top', fontsize=6.5,
-             color=svf.REF_TEXT)
-    svf.save(fig, f'{out}/showcase', 'interpolation')
+        axes[1, col].set_xlabel(f'Noise kept: {kept:.0f} %')
+    axes[0, 0].set_ylabel(f'Rotated by {angle:g}°')
+    axes[1, 0].set_ylabel('Enlarged')
+    svf.save(fig, out, 'interpolation')
     plt.close(fig)
 
 
@@ -709,33 +776,31 @@ def fig_transforms(data_dir, out):
     """
     plt = svf.paper_style()
     spatial = SpatialAugmentations(**SINC)
-    still = spatial.sample_augmentations(1)[0]
     columns = (('As scanned', {}),
                ('Shift\n10 % and 5 %', dict(do_translate=True, tx=0.2, ty=0.1)),
                ('Rotation\n15°', dict(do_z_rot=True, z_angle_deg=15.0)),
                ('Zoom\n1.25×', dict(do_zoom=True, zoom_xyz=(0.8, 0.8, 1.0))),
-               ('Zoom per axis\n1.25× and 0.85×', dict(do_anisotropic=True,
-                                                       zoom_xyz=(0.8, 1 / 0.85, 1.0))),
+               ('Zoom per axis\n1.25×, 0.85×', dict(do_anisotropic=True,
+                                                    zoom_xyz=(0.8, 1 / 0.85, 1.0))),
                ('Shear\n0.2', dict(do_shear=True, shear_xy=(0.2, 0.0))),
                ('Flip', dict(do_flip=True, flip_y=True)))
     columns += (('All together', {k: v for _, spec in columns for k, v in spec.items()}),)
     _, k, _ = example(data_dir, CONTRASTS[0][0])
-    images = ifft2c(k[len(k) // 2][None])
+    images = ifft2c(k[SLICE][None])
     vmax = float(rss(images).quantile(0.999))
     spectrum = lambda im: rss(fft2c(im))[0].clamp_min(1e-9).log10()
     k_max = float(spectrum(images).max())
     fig, axes = plt.subplots(3, len(columns), figsize=(svf.COL2, 0.4 * svf.COL2),
                              gridspec_kw=dict(wspace=0.03, hspace=0.03))
     for col, (text, spec) in enumerate(columns):
-        im = spatial.apply(images.permute(0, 2, 3, 1), aug_spec_list=[dict(still, **spec)]
-                           )[0].permute(0, 3, 1, 2).to(images.dtype) if spec else images
+        im = moved(spatial, images, spec) if spec else images
         show(axes[0, col], rss(im)[0], vmax)
         phase(plt, axes[1, col], im[0, 0], 0.08 * vmax)
         show(axes[2, col], spectrum(im), k_max, k_max - 3.5, 'magma')
-        axes[0, col].set_title(text, fontsize=6.5, pad=3)
+        axes[0, col].set_title(text, fontsize=7, pad=3)
     for ax, text in zip(axes[:, 0], ('Image', 'Phase, coil 1', 'k-space')):
         ax.set_ylabel(text)
-    svf.save(fig, f'{out}/showcase', 'transforms')
+    svf.save(fig, out, 'transforms')
     plt.close(fig)
 
 
@@ -748,7 +813,7 @@ def fig_example(data_dir, out, seed=5):
     plt = svf.paper_style()
     rng = np.random.default_rng(seed)
     _, k, lines = example(data_dir, CONTRASTS[1][0])
-    images = ifft2c(k[len(k) // 2][None])
+    images = ifft2c(k[SLICE][None])
     augmented = augmenter('augmentrum', 1, rng)(images, 1)
     vmax = float(images.abs().quantile(0.9995))
     coils = images.shape[1]
@@ -763,7 +828,7 @@ def fig_example(data_dir, out, seed=5):
             else:
                 show(ax, (images, augmented)[row][0, coil].abs(), vmax)
             if row == 0:
-                ax.set_title(f'Coil {coil + 1}', fontsize=7, pad=3)
+                ax.set_title(f'Coil {coil + 1}')
             if coil == 0:
                 ax.set_ylabel(text)
     low = fig.add_gridspec(2, 3, left=0.185, right=0.875, top=0.41, bottom=0.02, wspace=0.03,
@@ -778,7 +843,7 @@ def fig_example(data_dir, out, seed=5):
         show(ax, spectrum(x), k_max, k_max - 3.5, 'magma')
         ax.set_title('Fully sampled' if acceleration == 1 else
                      f'{acceleration}×: {int(x[0, 0].abs().sum(0).count_nonzero())} of '
-                     f'{lines[1] - lines[0]} lines', fontsize=7, pad=3)
+                     f'{lines[1] - lines[0]} lines')
         if col == 0:
             ax.set_ylabel('k-space')
         ax = fig.add_subplot(low[1, col])
@@ -786,37 +851,31 @@ def fig_example(data_dir, out, seed=5):
         ax.set_xlabel('Target' if acceleration == 1 else 'Zero-filled input')
         if col == 0:
             ax.set_ylabel('Sum of squares')
-    svf.save(fig, f'{out}/showcase', 'training_example')
+    svf.save(fig, out, 'training_example')
     plt.close(fig)
 
 
-def fig_noise(data_dir, out, at=7.0, air=24, slices=6, size=128):
+def fig_noise(data_dir, out, readings, at=7.0, air=24, slices=6):
     """
-    What reading a rotated image does to its noise, for MRAugment's bilinear reading and
-    Augmentrum's sinc reading: the standard deviation an image of white noise keeps against the
-    rotation angle (the middle half of *size* pixels), and the power over spatial frequency of a
-    scan's noise after a rotation by *at* degrees (real part, every coil, the air in the four
-    corners of its middle *slices*).
+    What reading a rotated image does to its noise, for each of *readings*: the standard
+    deviation an image of white noise keeps against the rotation angle, and the power over
+    spatial frequency of a scan's noise after a rotation by *at* degrees (real part, every coil,
+    the air in the four corners of its middle *slices*).
     """
     plt = svf.paper_style()
-    readings = (('MRAugment: bilinear', NETS[1][2], 's', None),
-                ('Augmentrum: sinc', NETS[3][2], '^', SpatialAugmentations(**SINC)))
-    turn = lambda image, angle, reader: transform(image, dict(STILL, angle=angle), reader)
     fig, (left, right) = plt.subplots(1, 2, figsize=(svf.COL2, 2.5), gridspec_kw=dict(wspace=0.3))
 
-    noise = torch.randn(4, size, size, dtype=torch.complex64, generator=torch.manual_seed(0))
-    middle = (..., slice(size // 4, -size // 4), slice(size // 4, -size // 4))
     angles = (1, 2, 3, 5, 7, 10, 15, 20, 30, 45, 60, 75, 85, 88, 90)
-    left.axhline(100, color=svf.NONE_COLOR, lw=1.2)
-    for text, color, marker, reader in readings:
-        kept = [100 * float(turn(noise, angle, reader)[middle].std() / noise[middle].std())
-                for angle in angles]
-        left.plot(angles, kept, '-', marker=marker, color=color, ms=3.4, mec='white', mew=0.4)
+    left.axhline(100, color=svf.NONE_COLOR, lw=1.2, label='As scanned')
+    for text, color, marker, sinc in readings:
+        left.plot(angles, [noise_kept(angle, sinc) for angle in angles], '-', marker=marker,
+                  color=color, ms=3.4, mec='white', mew=0.4, label=text)
     left.set_ylim(0, 115)
     left.set_xticks(range(0, 91, 15))
     left.set_xlabel('Rotation [°]')
     left.set_ylabel('Noise kept [%]')
-    left.set_title('White noise', loc='left', fontsize=7.5)
+    left.set_title('White noise')
+    left.legend(loc='lower right')
 
     _, k, _ = example(data_dir, CONTRASTS[0][0])
     images = ifft2c(k[(len(k) - slices) // 2:][:slices])
@@ -834,22 +893,408 @@ def fig_noise(data_dir, out, at=7.0, air=24, slices=6, size=128):
 
     scan = power(patches(images))
     lines = [('As scanned', svf.NONE_COLOR, 'o', scan)] + [
-        (text, color, marker, power(patches([turn(im, at, reader) for im in images])))
-        for text, color, marker, reader in readings]
+        (text, color, marker, power(patches([turned(im, at, sinc) for im in images])))
+        for text, color, marker, sinc in readings]
     for text, color, marker, spectrum in lines:
         right.plot((bins[:-1] + bins[1:]) / 2, spectrum / scan.mean(), '-', marker=marker,
-                   color=color, ms=3.4, mec='white', mew=0.4, label=text)
+                   color=color, ms=3.4, mec='white', mew=0.4)
     right.set_ylim(0, None)
     right.set_xlabel('Spatial frequency [cycles per pixel]')
     right.set_ylabel("Noise power [the scan's mean = 1]")
-    right.set_title(f'A scan\'s noise in air after {at:g}°', loc='left', fontsize=7.5)
-    right.legend(loc='lower left', handletextpad=0.5)
+    right.set_title(f"A scan's noise after {at:g}°")
     for ax in (left, right):
         svf.grid(ax, 'y')
-    svf.save(fig, f'{out}/showcase', 'interpolation_noise')
+    svf.save(fig, out, 'interpolation_noise')
     plt.close(fig)
 
 
+#*************#
+#   gallery   #
+#*************#
+def fig_gallery(data_dir, out, name, rows, headers=('Weak', 'Medium', 'Strong'), view='image'):
+    """
+    The gallery of Augmentrum's spatial transforms: a transform per row (*rows*, as "GALLERY"),
+    the slice as scanned and under the transform at each of its sizes, with the size in the
+    panel. *view* is the sum-of-squares image, the first coil's phase or the k-space's magnitude
+    (logarithmic).
+    """
+    plt = svf.paper_style()
+    spatial = SpatialAugmentations(**SINC)
+    _, k, _ = example(data_dir, CONTRASTS[0][0])
+    images = ifft2c(k[SLICE][None])
+    vmax = float(rss(images).quantile(0.999))
+    spectrum = lambda im: rss(fft2c(im))[0].clamp_min(1e-9).log10()
+    k_max = float(spectrum(images).max())
+
+    def paint(ax, im):
+        if view == 'image':
+            show(ax, rss(im)[0], vmax)
+        elif view == 'phase':
+            phase(plt, ax, im[0, 0], 0.08 * vmax)
+        else:
+            show(ax, spectrum(im), k_max, k_max - 3.5, 'magma')
+
+    side = 0.185 * svf.COL2
+    fig, axes = plt.subplots(len(rows), 4, figsize=(4 * side + 0.3, len(rows) * side + 0.2),
+                             gridspec_kw=dict(wspace=0.03, hspace=0.03), squeeze=False)
+    for row, (text, sizes) in enumerate(rows):
+        paint(axes[row, 0], images)
+        for ax, (spec, label) in zip(axes[row, 1:], sizes):
+            paint(ax, moved(spatial, images, spec))
+            note(ax, label)
+        axes[row, 0].set_ylabel(text)
+    for ax, text in zip(axes[0], ('As scanned',) + tuple(headers)):
+        ax.set_title(text)
+    svf.save(fig, out, name)
+    plt.close(fig)
+
+
+def fig_draws(data_dir, out, draws=6, seed=1):
+    """Draws of Augmentrum's recipe and of its wider ranges (the conditions of "RANGES") on one
+    slice, a recipe per row, the slice as scanned first."""
+    plt = svf.paper_style()
+    _, k, _ = example(data_dir, CONTRASTS[0][0])
+    images = ifft2c(k[SLICE][None])
+    vmax = float(rss(images).quantile(0.999))
+    side = svf.COL2 / (draws + 1.25)
+    fig, axes = plt.subplots(len(RANGES), draws + 1,
+                             figsize=(svf.COL2, len(RANGES) * side + 0.2),
+                             gridspec_kw=dict(wspace=0.03, hspace=0.03))
+    for row, (condition, text, _) in enumerate(RANGES):
+        drawn = rss(augmenter(condition, 1, np.random.default_rng(seed))(
+            images.expand(draws, -1, -1, -1), 1))
+        for ax, image in zip(axes[row], [rss(images)[0], *drawn]):
+            show(ax, image, vmax)
+        axes[row, 0].set_ylabel(text.replace(', ', ',\n'))
+    axes[0, 0].set_title('As scanned')
+    axes[0, (draws + 1) // 2].set_title('Random draws')
+    svf.save(fig, out, 'draws')
+    plt.close(fig)
+
+
+def fig_readings(data_dir, out, angles=(2.0, 7.0, 15.0, 45.0), size=56):
+    """
+    Bilinear against sinc interpolation over the rotation angle: the middle of a slice (*size*
+    pixels) as scanned and rotated, a reading per row, with the share of white noise each keeps.
+    """
+    plt = svf.paper_style()
+    _, k, _ = example(data_dir, CONTRASTS[0][0])
+    image = ifft2c(k[SLICE])
+    vmax = float(rss(image[None]).quantile(0.999))
+    middle = (slice((image.shape[-2] - size) // 2, (image.shape[-2] + size) // 2),
+              slice((image.shape[-1] - size) // 2, (image.shape[-1] + size) // 2))
+    side = svf.COL2 / (len(angles) + 1.25)
+    fig, axes = plt.subplots(len(READINGS), len(angles) + 1,
+                             figsize=(svf.COL2, len(READINGS) * side + 0.2),
+                             gridspec_kw=dict(wspace=0.03, hspace=0.03))
+    for row, (text, _, _, sinc) in enumerate(READINGS):
+        show(axes[row, 0], rss(image[None])[0][middle], vmax)
+        for ax, angle in zip(axes[row, 1:], angles):
+            im = turned(image, angle, sinc)
+            show(ax, rss(im[None])[0][middle], vmax)
+            note(ax, f'Noise {noise_kept(angle, sinc):.0f} %', 'bottom')
+            if row == 0:
+                ax.set_title(f'{angle:g}°')
+        axes[row, 0].set_ylabel(text)
+    axes[0, 0].set_title('As scanned')
+    svf.save(fig, out, 'interpolation')
+    plt.close(fig)
+
+
+def fig_undersampling(data_dir, out, seed=0):
+    """What the networks get: a slice of each contrast fully sampled and with the lines kept at
+    each acceleration, as k-space (magnitude, logarithmic) and as the zero-filled image."""
+    plt = svf.paper_style()
+    columns = (1,) + tuple(CENTRE)
+    side = svf.COL2 / (2 * len(columns) + 0.5)
+    fig, axes = plt.subplots(len(CONTRASTS), 2 * len(columns),
+                             figsize=(svf.COL2, len(CONTRASTS) * side + 0.3),
+                             gridspec_kw=dict(wspace=0.03, hspace=0.03))
+    spectrum = lambda x: rss(x)[0].clamp_min(1e-9).log10()
+    for row, (contrast, text) in enumerate(CONTRASTS):
+        _, k, lines = example(data_dir, contrast)
+        images = ifft2c(k[SLICE][None])
+        rng = np.random.default_rng(seed)
+        vmax, k_max = float(rss(images).quantile(0.999)), float(spectrum(fft2c(images)).max())
+        for col, acceleration in enumerate(columns):
+            k0 = fft2c(images) if acceleration == 1 else measure(images, [lines], acceleration,
+                                                                 rng)[0]
+            show(axes[row, col], spectrum(k0), k_max, k_max - 3.5, 'magma')
+            show(axes[row, len(columns) + col], rss(ifft2c(k0))[0], vmax)
+            if row == 0:
+                for ax, kind in ((axes[0, col], 'k-space'),
+                                 (axes[0, len(columns) + col], 'Image')):
+                    ax.set_title(f'{kind}\nfully sampled' if acceleration == 1
+                                 else f'{kind}\n{acceleration}×', fontsize=7)
+        axes[row, 0].set_ylabel(text)
+    svf.save(fig, out, 'undersampling')
+    plt.close(fig)
+
+
+def fig_slices(data_dir, out, shown=(1, 4, 7, 10, 13, 16)):
+    """The data: slices of one subject from the top of the head down, a contrast per row."""
+    plt = svf.paper_style()
+    side = svf.COL2 / (len(shown) + 0.25)
+    fig, axes = plt.subplots(len(CONTRASTS), len(shown),
+                             figsize=(svf.COL2, len(CONTRASTS) * side + 0.2),
+                             gridspec_kw=dict(wspace=0.03, hspace=0.03))
+    for row, (contrast, text) in enumerate(CONTRASTS):
+        _, k, _ = example(data_dir, contrast)
+        images = rss(ifft2c(k))
+        for ax, z in zip(axes[row], shown):
+            show(ax, images[z], float(images.quantile(0.999)))
+            if row == 0:
+                ax.set_title(f'Slice {z + 1}')
+        axes[row, 0].set_ylabel(text)
+    svf.save(fig, out, 'contrasts')
+    plt.close(fig)
+
+
+#***********#
+#   t-sne   #
+#***********#
+def embed(features, perplexity=30):
+    from sklearn.manifold import TSNE
+    return TSNE(perplexity=perplexity, init='pca', random_state=0).fit_transform(features)
+
+
+def coarse(images, side=8):
+    """Images (n, H, W) averaged over *side* pixels, as rows."""
+    return F.avg_pool2d(images[:, None], side).flatten(1).numpy()
+
+
+def slice_sets(data_dir, draws=4, seed=0):
+    """
+    What the t-SNE figures embed: the slices of the first training subject (the subject the
+    one-subject runs of the first seed train on; each contrast's first repetition), *draws* draws
+    of each under every recipe of "RANGES", and the test subjects' slices (the first repetitions).
+    {'train' | condition | 'test': (sum-of-squares images, contrast of each)}, the draws in the
+    order of the training slices, draw after draw.
+    """
+    files = scans('train', data_dir)
+    first = str(np.random.default_rng(seed).permutation(sorted(files))[0])
+    coil_images, contrast = [], []
+    for c, (key, _) in enumerate(CONTRASTS):
+        k = example(data_dir, key, 'train', first)[1]
+        coil_images.append(ifft2c(k))
+        contrast += [c] * len(k)
+    coil_images, contrast = torch.cat(coil_images), np.array(contrast)
+    sets = {'train': (rss(coil_images), contrast)}
+    for condition, _, _ in RANGES:
+        augment = augmenter(condition, 1, np.random.default_rng(seed))
+        sets[condition] = (torch.cat([rss(augment(coil_images, 1)) for _ in range(draws)]),
+                           np.tile(contrast, draws))
+    test, contrast = [], []
+    for subject in sorted(scans('test', data_dir)):
+        for c, (key, _) in enumerate(CONTRASTS):
+            test.append(rss(ifft2c(example(data_dir, key, 'test', subject)[1])))
+            contrast += [c] * len(test[-1])
+    sets['test'] = (torch.cat(test), np.array(contrast))
+    return sets
+
+
+def scatter(ax, xy, kind, color=None, size=1.0):
+    """A set's points in a map: the test subjects' small and grey behind, the training
+    subject's dark, the augmented draws in *color* with a dark edge."""
+    style = dict(test=dict(s=5, color='#C8C8C8', lw=0, zorder=1, label='Test subjects'),
+                 train=dict(s=20, color=svf.NONE_COLOR, ec='black', lw=0.4, zorder=3,
+                            label='Training subject'),
+                 draws=dict(s=13, color=color, ec='black', lw=0.3, zorder=2, label='Augmented'))
+    return ax.scatter(*xy.T, **dict(style[kind], s=size * style[kind]['s']))
+
+
+def bare(ax):
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.set_aspect('equal', adjustable='datalim')
+    for spine in ax.spines.values():
+        spine.set_visible(True)
+
+
+def fig_tsne_recipes(sets, out):
+    """One map of every set's slices, a panel per recipe with that recipe's draws drawn."""
+    plt = svf.paper_style()
+    names = list(sets)
+    xy = dict(zip(names, np.split(embed(np.concatenate([coarse(sets[n][0]) for n in names])),
+                                  np.cumsum([len(sets[n][0]) for n in names])[:-1])))
+    fig, axes = plt.subplots(1, len(RANGES), figsize=(svf.COL2, svf.COL2 / len(RANGES) + 0.35),
+                             gridspec_kw=dict(wspace=0.04))
+    for ax, (condition, text, color) in zip(axes, RANGES):
+        scatter(ax, xy['test'], 'test', size=0.5)
+        scatter(ax, xy[condition], 'draws', color, 0.5)
+        scatter(ax, xy['train'], 'train', size=0.5)
+        ax.set_title(text.split(', ')[-1].capitalize())
+        bare(ax)
+    legend_row(fig, axes[0], 0.98)
+    svf.save(fig, out, 'recipes')
+    plt.close(fig)
+
+
+def fig_tsne_selected(sets, condition, out, name, perplexity=30, shown=(3, 10, 23, 41)):
+    """
+    The map of the training subject's slices, their draws under one recipe and the test
+    subjects' slices and, beside it, the training slices *shown* (numbered in the map) each with
+    its draws.
+    """
+    plt = svf.paper_style()
+    color = dict((c, col) for c, _, col in RANGES)[condition]
+    train, drawn, test = (sets[n][0] for n in ('train', condition, 'test'))
+    xy_train, xy_drawn, xy_test = np.split(
+        embed(np.concatenate([coarse(s) for s in (train, drawn, test)]), perplexity),
+        [len(train), len(train) + len(drawn)])
+    draws = len(drawn) // len(train)
+    fig = plt.figure(figsize=(0.98 * svf.COL2, 0.41 * svf.COL2))
+    ax = fig.add_axes([0.0, 0.0, 0.44, 0.93])
+    scatter(ax, xy_test, 'test')
+    scatter(ax, xy_drawn, 'draws', color)
+    scatter(ax, xy_train, 'train')
+    for number, i in enumerate(shown, 1):
+        own = xy_drawn[i::len(train)]
+        for point in own:
+            ax.plot(*zip(xy_train[i], point), color='black', lw=0.5, zorder=2.5)
+        ax.scatter(*own.T, s=13, color=color, ec='black', lw=0.8, zorder=4)
+        ax.scatter(*xy_train[i], s=34, color=svf.NONE_COLOR, ec='black', lw=0.8, zorder=5)
+        ax.annotate(str(number), xy_train[i], xytext=(5, 5), textcoords='offset points',
+                    fontsize=8, zorder=6,
+                    bbox=dict(fc='white', ec='none', alpha=0.8, pad=0.8))
+    bare(ax)
+    ax.legend(loc='lower center', bbox_to_anchor=(0.5, 1.0), ncol=3)
+    grid = fig.add_gridspec(len(shown), draws + 1, left=0.5, right=1.0, top=0.93, bottom=0.0,
+                            wspace=0.03, hspace=0.03)
+    vmax = float(train.quantile(0.999))
+    for row, i in enumerate(shown):
+        for col, image in enumerate([train[i], *drawn[i::len(train)]]):
+            tile = fig.add_subplot(grid[row, col])
+            show(tile, image, vmax)
+            if col == 0:
+                tile.set_ylabel(str(row + 1), rotation=0, labelpad=7, va='center', fontsize=8)
+            if row == 0 and col < 2:
+                tile.set_title(('As scanned', 'Augmented')[col], loc='left')
+    svf.save(fig, out, name)
+    plt.close(fig)
+
+
+def fig_tsne_contrasts(sets, out, conditions=('augmentrum', 'augmentrum-wide')):
+    """A map per contrast (columns) and recipe (rows): the training subject's slices of the
+    contrast, their draws and the test subjects' slices of it."""
+    plt = svf.paper_style()
+    labels = dict((c, (text, color)) for c, text, color in RANGES)
+    side = svf.COL2 / (len(CONTRASTS) + 0.2)
+    fig, axes = plt.subplots(len(conditions), len(CONTRASTS),
+                             figsize=(svf.COL2, len(conditions) * side),
+                             gridspec_kw=dict(wspace=0.04, hspace=0.04))
+    for row, condition in enumerate(conditions):
+        for col, (_, text) in enumerate(CONTRASTS):
+            parts = [sets[n][0][sets[n][1] == col] for n in ('train', condition, 'test')]
+            xy = np.split(embed(np.concatenate([coarse(p) for p in parts])),
+                          np.cumsum([len(p) for p in parts])[:-1])
+            ax = axes[row, col]
+            scatter(ax, xy[2], 'test')
+            scatter(ax, xy[1], 'draws', labels[condition][1])
+            scatter(ax, xy[0], 'train')
+            bare(ax)
+            if row == 0:
+                ax.set_title(text)
+        axes[row, 0].set_ylabel(labels[condition][0])
+    legend_row(fig, axes[0, 0], 0.93)
+    svf.save(fig, out, 'contrasts')
+    plt.close(fig)
+
+
+def fig_tsne_perplexity(sets, out, condition='augmentrum', perplexities=(5, 15, 30, 60)):
+    """The map of the training subject's slices, Augmentrum's draws and the test subjects' slices
+    at several perplexities."""
+    plt = svf.paper_style()
+    color = dict((c, col) for c, _, col in RANGES)[condition]
+    parts = [coarse(sets[n][0]) for n in ('train', condition, 'test')]
+    fig, axes = plt.subplots(1, len(perplexities),
+                             figsize=(svf.COL2, svf.COL2 / len(perplexities) + 0.35),
+                             gridspec_kw=dict(wspace=0.04))
+    for ax, perplexity in zip(axes, perplexities):
+        xy = np.split(embed(np.concatenate(parts), perplexity),
+                      np.cumsum([len(p) for p in parts])[:-1])
+        scatter(ax, xy[2], 'test', size=0.5)
+        scatter(ax, xy[1], 'draws', color, 0.5)
+        scatter(ax, xy[0], 'train', size=0.5)
+        ax.set_title(f'Perplexity {perplexity}')
+        bare(ax)
+    legend_row(fig, axes[0], 0.98)
+    svf.save(fig, out, 'perplexity')
+    plt.close(fig)
+
+
+def fig_tsne_layout(sets, out, condition='augmentrum'):
+    """What orders the map: the points of the training subject, Augmentrum's draws and the test
+    subjects by contrast, and by the slice's place in the head."""
+    plt = svf.paper_style()
+    names = ('train', condition, 'test')
+    xy = embed(np.concatenate([coarse(sets[n][0]) for n in names]))
+    contrast = np.concatenate([sets[n][1] for n in names])
+    depth = np.concatenate([np.tile(np.arange(18), len(sets[n][0]) // 18) for n in names]) + 1
+    fig, (left, right) = plt.subplots(1, 2, figsize=(svf.COL2, 0.48 * svf.COL2),
+                                      gridspec_kw=dict(wspace=0.04))
+    for c, ((_, text), color) in enumerate(zip(CONTRASTS, ('#4477AA', '#CCBB44', '#AA3377'))):
+        left.scatter(*xy[contrast == c].T, s=7, color=color, ec='black', lw=0.2, label=text)
+    left.legend(loc='upper left')
+    left.set_title('By contrast')
+    points = right.scatter(*xy.T, s=7, c=depth, cmap='magma', vmin=1, vmax=20, ec='black', lw=0.2)
+    bar = fig.colorbar(points, ax=right, fraction=0.04, pad=0.02, ticks=(1, 6, 12, 18))
+    bar.set_label('Slice, from the top of the head')
+    right.set_title('By slice')
+    for ax in (left, right):
+        bare(ax)
+    svf.save(fig, out, 'layout')
+    plt.close(fig)
+
+
+def fig_tsne_coverage(sets, out, patch=32, patches=4000, seed=0):
+    """
+    How near the training images lie to the test subjects': the distance from every test slice
+    to the nearest training image (the training subject's slices as scanned, or their draws under
+    each recipe), over the distance to the nearest slice as scanned; and the same for *patches*
+    patches of *patch* pixels within the head drawn from each set.
+    """
+    plt = svf.paper_style()
+    rng = np.random.default_rng(seed)
+
+    def cut(images):
+        """Random patches whose middle lies in the head."""
+        rows = []
+        while len(rows) < patches:
+            image = images[rng.integers(len(images))]
+            r, c = rng.integers(0, image.shape[0] - patch), rng.integers(0, image.shape[1] - patch)
+            if image[r + patch // 2, c + patch // 2] > 0.15 * image.max():
+                rows.append(image[r:r + patch, c:c + patch].flatten())
+        return torch.stack(rows)
+
+    nearest = lambda a, b: torch.cdist(a, b).amin(1).numpy()
+    whole = {n: torch.from_numpy(coarse(s[0])) for n, s in sets.items()}
+    parts = {n: cut(s[0]) for n, s in sets.items()}
+    rows = [('train', 'As scanned', svf.NONE_COLOR)] + [
+        (c, text.split(', ')[-1].capitalize().replace('Ranges ', ''), color)
+        for c, text, color in RANGES]
+    fig, axes = plt.subplots(1, 2, figsize=(svf.COL2, 2.4), gridspec_kw=dict(wspace=0.3))
+    for ax, rows_of, title in zip(axes, (whole, parts),
+                                  ('Whole slices', f'Patches of {patch} pixels')):
+        base = nearest(rows_of['test'], rows_of['train'])
+        for x, (name, text, color) in enumerate(rows):
+            ratio = nearest(rows_of['test'], rows_of[name]) / base
+            ax.boxplot(ratio, positions=[x], widths=0.6, showfliers=False, patch_artist=True,
+                       medianprops=dict(color='black', lw=1.0),
+                       boxprops=dict(fc=color, ec='black', lw=0.6), whiskerprops=dict(lw=0.6),
+                       capprops=dict(lw=0.6))
+        ax.axhline(1, color=svf.NONE_COLOR, lw=0.8, zorder=0)
+        ax.set_xticks(range(len(rows)), [text.replace(' ', '\n') for _, text, _ in rows])
+        ax.set_title(title)
+        svf.grid(ax, 'y')
+    axes[0].set_ylabel('Distance to the nearest\ntraining image [as scanned = 1]')
+    svf.save(fig, out, 'coverage')
+    plt.close(fig)
+
+
+#****************#
+#   the scores   #
+#****************#
 def per_subject(rows):
     """Scans' scores (subject, scan, values) as {score: its mean per subject, by subject}."""
     scores = {}
@@ -896,11 +1341,14 @@ def gains(runs, model, condition, acceleration, n, against='none'):
     return {seed: ours[seed] - theirs[seed] for seed in ours if seed in theirs}
 
 
-def grid_table(runs, out):
-    """Every scored run (CSV): its test scores as the mean over the test subjects, the SSIM with
-    its standard error and its change against no augmentation, subject by subject."""
+def grid_table(runs, out, nets):
+    """Every scored run of the conditions *nets* (CSV): its test scores as the mean over the test
+    subjects, the SSIM with its standard error and its change against no augmentation, subject
+    by subject."""
     rows = []
     for (model, condition, acceleration, n), cell in sorted(runs.items()):
+        if condition not in [c for c, *_ in nets]:
+            continue
         gain = gains(runs, model, condition, acceleration, n)
         for seed, run in sorted(cell.items()):
             if len(run['ssim']):
@@ -912,35 +1360,18 @@ def grid_table(runs, out):
                     svf.mean_se(gain[seed]) if seed in gain else (np.nan, np.nan))
                 rows.append(row)
     if rows:
-        svs.write_curve(rows, os.path.join(out, 'ablation', 'scores.csv'))
+        svs.write_curve(rows, os.path.join(out, 'scores.csv'))
 
 
-def panels(plt, height):
-    """The figure and its panels (axes, model, acceleration), a row per network and a column per
-    acceleration, each over the training subjects."""
-    fig, axes = plt.subplots(len(MODELS), len(CENTRE), figsize=(svf.COL2, height), sharex=True,
-                             gridspec_kw=dict(wspace=0.25, hspace=0.2), squeeze=False)
-    drawn = [(axes[row, col], model, acceleration) for row, model in enumerate(MODELS)
-             for col, acceleration in enumerate(CENTRE)]
-    for ax, model, acceleration in drawn:
-        ax.set_xscale('log')
-        ax.set_xticks(N_SUBJECTS, [str(n) for n in N_SUBJECTS])
-        ax.minorticks_off()
-        ax.set_title(f'{NAMES[model]}, {acceleration}×', loc='left', fontsize=7.5)
-        svf.grid(ax, 'y')
-    fig.supxlabel('Training subjects', y=0.02, fontsize=7.5)
-    fig.text(0.9, 0.0, 'Filled: mean over the training seeds; open: each seed', ha='right',
-             va='top', color=svf.REF_TEXT)
-    return fig, drawn
-
-
-def fig_subjects(runs, out):
-    """The test SSIM of every condition against the training subjects: the mean over the
-    training seeds, each seed open beside it."""
+def fig_subjects(runs, out, nets):
+    """The test SSIM of the conditions *nets* against the training subjects: the mean over the
+    training seeds filled, each seed open beside it; a row per network, a column per
+    acceleration."""
     plt = svf.paper_style()
-    fig, drawn = panels(plt, 4.2)
-    for ax, model, acceleration in drawn:
-        for condition, text, color, marker in NETS:
+    fig, axes = plt.subplots(len(MODELS), len(CENTRE), figsize=(svf.COL2, 4.2), sharex=True,
+                             gridspec_kw=dict(wspace=0.25, hspace=0.22), squeeze=False)
+    for ax, (model, acceleration) in zip(axes.ravel(), CELLS):
+        for condition, text, color, marker in nets:
             scores = {n: [s.mean() for s in test_ssim(runs, model, condition, acceleration,
                                                       n).values()] for n in N_SUBJECTS}
             scores = {n: s for n, s in scores.items() if s}
@@ -950,61 +1381,67 @@ def fig_subjects(runs, out):
                 if len(s) > 1:
                     ax.plot([n] * len(s), s, ls='none', marker=marker, ms=2.4, mfc='white',
                             mec=color, mew=0.6, zorder=1)
+        ax.set_xscale('log')
+        ax.set_xticks(N_SUBJECTS, [str(n) for n in N_SUBJECTS])
+        ax.minorticks_off()
+        ax.set_title(f'{NAMES[model]}, {acceleration}×')
         ax.set_ylabel('Test SSIM')
-    drawn[0][0].legend(loc='lower left', ncol=len(NETS), bbox_to_anchor=(0.0, 1.12),
-                       handletextpad=0.4, columnspacing=1.2)
-    svf.save(fig, f'{out}/ablation', 'subjects')
+        svf.grid(ax, 'y')
+    axes[0, 0].legend(loc='lower right')
+    fig.supxlabel('Training subjects', y=0.02, fontsize=7.5)
+    svf.save(fig, out, 'subjects')
     plt.close(fig)
 
 
-def strips(runs, conditions, against, ylabel, name, out):
+def strips(runs, out, name, conditions, against, ylabel):
     """
-    What *conditions* change in the test SSIM against the condition *against* trained on the same
-    subjects: every test subject (the mean over the training seeds) and, as a bar with its value,
-    their mean; a row per network and acceleration, a column per number of training subjects.
+    What *conditions* (as "NETS") change in the test SSIM against the condition *against*
+    trained on the same subjects: every test subject (the mean over the training seeds) and, as
+    a bar with its value, their mean, at each acceleration; a row per network, a column per
+    number of training subjects.
     """
     plt = svf.paper_style()
-    fig, axes = plt.subplots(len(CELLS), len(N_SUBJECTS), figsize=(svf.COL2, 6.0), sharex=True,
-                             gridspec_kw=dict(wspace=0.36, hspace=0.14))
+    fig, axes = plt.subplots(len(MODELS), len(N_SUBJECTS), figsize=(svf.COL2, 3.7), sharex=True,
+                             gridspec_kw=dict(wspace=0.36, hspace=0.12))
     rng = np.random.default_rng(0)
-    for row, (model, acceleration) in enumerate(CELLS):
+    width = 0.8 / len(conditions)
+    for row, model in enumerate(MODELS):
         for col, n in enumerate(N_SUBJECTS):
             ax = axes[row, col]
             ax.axhline(0, color=svf.NONE_COLOR, lw=0.9, zorder=1)
-            for x, (condition, text, color, _) in enumerate(conditions):
-                gain = np.mean(list(gains(runs, model, condition, acceleration, n,
-                                          against).values()), 0)
-                ax.plot(x + rng.uniform(-0.17, 0.17, len(gain)), gain, 'o', ms=2.2, color=color,
-                        alpha=0.4, mew=0, zorder=2)
-                ax.plot([x - 0.3, x + 0.3], [gain.mean()] * 2, color=color, lw=1.6, zorder=3,
-                        label=text)
-                under = gain.max() < 0
-                ax.annotate(f'{gain.mean():+.3f}', (x, gain.min() if under else gain.max()),
-                            xytext=(0, -2.5 if under else 2.5), textcoords='offset points',
-                            ha='center', va='top' if under else 'bottom', color=color,
-                            fontsize=6.5)
-            ax.margins(x=0.18, y=0.16)
-            ax.set_xticks([])
+            for group, acceleration in enumerate(CENTRE):
+                for i, (condition, text, color, _) in enumerate(conditions):
+                    x = group + (i - (len(conditions) - 1) / 2) * width
+                    gain = np.mean(list(gains(runs, model, condition, acceleration, n,
+                                              against).values()), 0)
+                    ax.plot(x + width * rng.uniform(-0.3, 0.3, len(gain)), gain, 'o', ms=2.2,
+                            color=color, alpha=0.4, mew=0, zorder=2)
+                    ax.plot([x - 0.4 * width, x + 0.4 * width], [gain.mean()] * 2, color=color,
+                            lw=1.6, zorder=3, label=None if group else text)
+                    under = gain.max() < 0
+                    ax.annotate(f'{gain.mean():+.3f}', (x, gain.min() if under else gain.max()),
+                                xytext=(0, -2.5 if under else 2.5), textcoords='offset points',
+                                ha='center', va='top' if under else 'bottom', color=color,
+                                fontsize=7, rotation=90 if len(conditions) > 2 else 0)
+            ax.margins(y=0.55 if len(conditions) > 2 else 0.16)
+            ax.set_xlim(-0.6, len(CENTRE) - 0.4)
+            ax.set_xticks(range(len(CENTRE)), [f'{acceleration}×' for acceleration in CENTRE])
             if row == 0:
                 ax.set_title(svf.subjects(n))
             svf.grid(ax, 'y')
-        axes[row, 0].set_ylabel(f'{NAMES[model]}, {acceleration}×')
-    axes[0, 0].legend(loc='lower left', ncol=len(conditions), bbox_to_anchor=(0.0, 1.2),
-                      handlelength=1.2, handletextpad=0.5, columnspacing=1.4)
-    fig.supylabel(ylabel, x=0.02, fontsize=7.5)
-    fig.text(0.9, 0.09, 'Dots: the 25 test subjects; bar and number: their mean', ha='right',
-             va='top', color=svf.REF_TEXT)
-    svf.save(fig, f'{out}/ablation', name)
+        axes[row, 0].set_ylabel(NAMES[model])
+    fig.supylabel(named_or_legend(fig, axes[0, 0], ylabel, conditions), x=0.02, fontsize=7.5)
+    fig.supxlabel('Acceleration', y=0.01, fontsize=7.5)
+    svf.save(fig, out, name)
     plt.close(fig)
 
 
-def fig_gain(runs, out):
-    strips(runs, AUGMENTED, 'none', 'Test SSIM against no augmentation (↑ better)', 'gain', out)
+def fig_gain(runs, out, nets):
+    strips(runs, out, 'gain', nets[1:], 'none', 'Test SSIM against no augmentation')
 
 
 def fig_versus(runs, out):
-    strips(runs, AUGMENTED[1:], 'mraugment', 'Test SSIM against MRAugment (↑ better)',
-           'against_mraugment', out)
+    strips(runs, out, 'against_mraugment', NETS[2:], 'mraugment', 'Test SSIM against MRAugment')
 
 
 def fig_rows(runs, conditions, sizes, name, out, acceleration=8):
@@ -1033,65 +1470,57 @@ def fig_rows(runs, conditions, sizes, name, out, acceleration=8):
                         alpha=0.4, mew=0, zorder=2)
                 ax.plot([g.mean()] * 2, [y - 0.34, y + 0.34], color=color, lw=1.6, zorder=3)
                 ax.annotate(f'{g.mean():+.3f}', (g.max(), y), xytext=(3, 0),
-                            textcoords='offset points', va='center', color=color, fontsize=6.5)
+                            textcoords='offset points', va='center', color=color, fontsize=7)
             ax.locator_params(axis='x', nbins=4)
             if row == 0:
                 ax.set_title(svf.subjects(n))
             svf.grid(ax, 'x')
         axes[row, 0].set_yticks(range(len(conditions)), [text for _, text, _ in conditions])
-        for tick, (_, _, color) in zip(axes[row, 0].get_yticklabels(), conditions):
-            tick.set_color(color)
         axes[row, 0].set_ylabel(NAMES[model])
-    axes[0, 0].invert_yaxis()
+    axes[0, 0].set_ylim(len(conditions) - 0.4, -0.6)
     for ax in axes[0]:
         lo, hi = ax.get_xlim()
         ax.set_xlim(lo - 0.08 * (hi - lo), hi + 0.3 * (hi - lo))
-    fig.supxlabel('Test SSIM against no augmentation (→ better)', y=0.0, fontsize=7.5)
-    fig.text(0.9, -0.06, f'Dots: the 25 test subjects; bar and number: their mean. '
-             f'{acceleration}×, one training seed', ha='right', va='top', color=svf.REF_TEXT)
-    svf.save(fig, f'{out}/ablation', name)
+    fig.supxlabel(f'Test SSIM against no augmentation, {acceleration}×', y=-0.04, fontsize=7.5)
+    svf.save(fig, out, name)
     plt.close(fig)
 
 
-def fig_scores(runs, out):
+def fig_scores(runs, out, nets):
     """The test SSIM of every cell as a table, the mean over the training seeds: shaded by how
-    far it lies under the best condition at that number of training subjects, the best in bold."""
+    far it lies under the best condition at that number of training subjects."""
     plt = svf.paper_style()
-    fig, axes = plt.subplots(2, 2, figsize=(svf.COL2, 2.7), gridspec_kw=dict(wspace=0.04,
-                                                                           hspace=0.22))
+    fig, axes = plt.subplots(2, 2, figsize=(svf.COL2, 0.5 * len(nets) + 0.9),
+                             gridspec_kw=dict(wspace=0.04, hspace=0.3))
     for ax, (model, acceleration) in zip(axes.ravel(), CELLS):
         table = np.array([[np.mean([s.mean() for s in test_ssim(runs, model, condition,
                                                                 acceleration, n).values()])
-                           for n in N_SUBJECTS] for condition, *_ in NETS])
+                           for n in N_SUBJECTS] for condition, *_ in nets])
         ax.imshow(table.max(0) - table, cmap='Greys', vmin=0, vmax=0.06, aspect='auto')
         for (row, col), value in np.ndenumerate(table):
-            best = value == table[:, col].max()
             ax.text(col, row, f'{value:.3f}', ha='center', va='center', fontsize=7.5,
-                    fontweight='bold' if best else 'normal',
                     color='white' if table[:, col].max() - value > 0.035 else svf.INK)
         ax.set_xticks(range(len(N_SUBJECTS)), [svf.subjects(n) for n in N_SUBJECTS])
-        ax.set_yticks(range(len(NETS)), [text for _, text, _, _ in NETS])
-        for tick, (_, _, color, _) in zip(ax.get_yticklabels(), NETS):
-            tick.set_color(color)
+        ax.set_yticks(range(len(nets)), [text for _, text, _, _ in nets])
         ax.tick_params(length=0, labelleft=ax in axes[:, 0], labelbottom=ax in axes[-1])
         for spine in ax.spines.values():
             spine.set_visible(False)
-        ax.set_title(f'{NAMES[model]}, {acceleration}×', loc='left', fontsize=7.5)
-    svf.save(fig, f'{out}/ablation', 'scores')
+        ax.set_title(f'{NAMES[model]}, {acceleration}×')
+    svf.save(fig, out, 'scores')
     plt.close(fig)
 
 
-def fig_contrasts(runs, model, acceleration, out):
+def fig_contrasts(runs, model, acceleration, out, nets):
     """
-    One network's test scores by contrast: what each augmentation changes against no
+    One network's test scores by contrast: what each augmentation of *nets* changes against no
     augmentation trained on the same subjects in the SSIM, the PSNR and the NMSE of the T1w, T2w
     and FLAIR scans (the mean over test subjects and training seeds), a column per number of
     training subjects.
     """
     plt = svf.paper_style()
-    changes = (('ssim', 'SSIM (↑ better)', lambda ours, none: ours - none),
-               ('psnr', 'PSNR [dB] (↑ better)', lambda ours, none: ours - none),
-               ('nmse', 'NMSE [%] (↓ better)', lambda ours, none: 100 * (ours / none - 1)))
+    changes = (('ssim', 'SSIM', lambda ours, none: ours - none),
+               ('psnr', 'PSNR [dB]', lambda ours, none: ours - none),
+               ('nmse', 'NMSE [%]', lambda ours, none: 100 * (ours / none - 1)))
     fig, axes = plt.subplots(len(changes), len(N_SUBJECTS), figsize=(svf.COL2, 4.6), sharex=True,
                              gridspec_kw=dict(wspace=0.36, hspace=0.14))
     for row, (score, text, change) in enumerate(changes):
@@ -1099,24 +1528,23 @@ def fig_contrasts(runs, model, acceleration, out):
             ax = axes[row, col]
             ax.axhline(0, color=svf.NONE_COLOR, lw=0.9, zorder=1)
             none = runs[model, 'none', acceleration, n]
-            for (condition, label, color, marker), dx in zip(AUGMENTED, (-0.22, 0.0, 0.22)):
+            for i, (condition, label, color, marker) in enumerate(nets[1:]):
                 cell = runs[model, condition, acceleration, n]
                 values = [np.mean([change(cell[seed]['contrasts'][c][score],
                                           none[seed]['contrasts'][c][score]).mean()
                                    for seed in cell]) for _, c in CONTRASTS]
-                ax.plot(np.arange(len(CONTRASTS)) + dx, values, ls='none', marker=marker,
-                        color=color, ms=4.5, mec='white', mew=0.4, zorder=3, label=label)
+                ax.plot(np.arange(len(CONTRASTS)) + 0.22 * (i - (len(nets) - 2) / 2), values,
+                        ls='none', marker=marker, color=color, ms=4.5, mec='white', mew=0.4,
+                        zorder=3, label=label)
             ax.margins(x=0.2, y=0.14)
             ax.set_xticks(range(len(CONTRASTS)), [c for _, c in CONTRASTS])
             if row == 0:
                 ax.set_title(svf.subjects(n))
             svf.grid(ax, 'y')
         axes[row, 0].set_ylabel(text)
-    axes[0, 0].legend(loc='lower left', ncol=len(AUGMENTED), bbox_to_anchor=(0.0, 1.2),
-                      handletextpad=0.2, columnspacing=1.2)
-    fig.supylabel(f'{NAMES[model]}, {acceleration}×: change against no augmentation', x=0.01,
-                  fontsize=7.5)
-    svf.save(fig, f'{out}/ablation', f'contrasts_{model}_acc{acceleration}')
+    fig.supylabel(named_or_legend(fig, axes[0, 0], 'Change against no augmentation', nets[1:]),
+                  x=0.01, fontsize=7.5)
+    svf.save(fig, out, f'contrasts_{model}_acc{acceleration}')
     plt.close(fig)
 
 
@@ -1157,7 +1585,7 @@ def fig_recipes(data_dir, out, draws=6, seed=1):
             if size is not None:
                 ax.barh(y + dy, 2 * size, left=-size, height=0.3, color=color)
             ax.text(-1.0 if size is None else 1.08, y + dy, label, color=color, va='center',
-                    fontsize=6.5)
+                    fontsize=7)
     ax.set_yticks(range(len(rows)), [text for text, *_ in rows])
     ax.invert_yaxis()
     ax.set_xlim(-1.02, 1.75)
@@ -1165,7 +1593,7 @@ def fig_recipes(data_dir, out, draws=6, seed=1):
     ax.tick_params(length=0)
     for spine in ax.spines.values():
         spine.set_visible(False)
-    ax.set_title('Range of each transform', loc='left', fontsize=7.5)
+    ax.set_title('Range of each transform')
 
     ax = fig.add_subplot(top[1])
     x = np.linspace(0, 1, 101)
@@ -1184,27 +1612,26 @@ def fig_recipes(data_dir, out, draws=6, seed=1):
     ax.set_ylim(0, 0.62)
     ax.set_xlabel('Training [% of the steps]')
     ax.set_ylabel('Probability per slice')
-    ax.set_title('How often', loc='left', fontsize=7.5)
+    ax.set_title('How often')
     svf.grid(ax, 'y')
 
     _, k, _ = example(data_dir, CONTRASTS[0][0])
-    images = ifft2c(k[len(k) // 2][None]).expand(draws, -1, -1, -1)
+    images = ifft2c(k[SLICE][None]).expand(draws, -1, -1, -1)
     vmax = float(rss(images[:1]).quantile(0.999))
-    low = fig.add_gridspec(2, draws, left=0.03, right=1, top=0.4, bottom=0.01, wspace=0.03,
+    low = fig.add_gridspec(2, draws, left=0.03, right=1, top=0.42, bottom=0.01, wspace=0.03,
                            hspace=0.03)
-    for row, (condition, text, color, _) in enumerate((NETS[1], NETS[3])):
+    for row, (condition, text, _, _) in enumerate((NETS[1], NETS[3])):
         drawn = rss(augmenter(condition, 1, np.random.default_rng(seed))(images, 1))
         for col in range(draws):
             ax = fig.add_subplot(low[row, col])
             show(ax, drawn[col], vmax)
             if col == 0:
-                ax.set_ylabel(text, color=color, fontweight='bold')
-    fig.text(0.03, 0.415, f'{draws} draws of each on one slice', fontsize=7.5, va='bottom')
-    svf.save(fig, f'{out}/ablation', 'recipes')
+                ax.set_ylabel(text)
+    svf.save(fig, out, 'recipes')
     plt.close(fig)
 
 
-def fig_training(runs, acceleration, out):
+def fig_training(runs, acceleration, out, nets):
     """The validation SSIM over training at one acceleration: a row per network, a column per
     number of training subjects, a line per training seed."""
     plt = svf.paper_style()
@@ -1213,7 +1640,7 @@ def fig_training(runs, acceleration, out):
     for row, model in enumerate(MODELS):
         for col, n in enumerate(N_SUBJECTS):
             ax = axes[row, col]
-            for condition, text, color, _ in NETS:
+            for condition, text, color, _ in nets:
                 cell = runs.get((model, condition, acceleration, n), {})
                 for seed, run in sorted(cell.items()):
                     ax.plot([h['step'] / 1000 for h in run['history']],
@@ -1223,167 +1650,238 @@ def fig_training(runs, acceleration, out):
                 ax.set_title(svf.subjects(n))
             svf.grid(ax, 'y')
         axes[row, 0].set_ylabel(f'{NAMES[model]}\nvalidation SSIM')
-    axes[0, 0].legend(loc='lower left', ncol=len(NETS), bbox_to_anchor=(0.0, 1.16),
-                      handletextpad=0.4, columnspacing=1.2)
+    legend_row(fig, axes[0, 0])
     fig.supxlabel('Training steps [thousands]', y=0.0, fontsize=7.5)
-    fig.text(0.9, -0.03, 'One line per training seed', ha='right', va='top', color=svf.REF_TEXT)
-    svf.save(fig, f'{out}/diagnostics', f'training_acc{acceleration}')
+    svf.save(fig, out, f'training_acc{acceleration}')
     plt.close(fig)
 
 
-def fig_overfitting(runs, out):
+def fig_overfitting(runs, out, nets):
     """
     How far each condition's validation SSIM falls between its best evaluation and the last
     step, the mean over the training seeds, with the step of the best: a row per network and
     acceleration, a column per number of training subjects.
     """
     plt = svf.paper_style()
-    fig, axes = plt.subplots(len(CELLS), len(N_SUBJECTS), figsize=(svf.COL2, 4.9), sharey=True,
-                             sharex='row', gridspec_kw=dict(wspace=0.2, hspace=0.3))
+    fig, axes = plt.subplots(len(CELLS), len(N_SUBJECTS), sharey=True, sharex='row',
+                             figsize=(svf.COL2, 4 * max(0.8, 0.27 * len(nets)) + 0.8),
+                             gridspec_kw=dict(wspace=0.2, hspace=0.36))
     for row, (model, acceleration) in enumerate(CELLS):
         for col, n in enumerate(N_SUBJECTS):
             ax = axes[row, col]
-            for y, (condition, text, color, _) in enumerate(NETS):
-                curves = [[h['val_ssim'] for h in run['history']]
-                          for _, run in sorted(runs[model, condition, acceleration, n].items())]
+            for y, (condition, text, color, _) in enumerate(nets):
+                cell = sorted(runs[model, condition, acceleration, n].items())
+                curves = [[h['val_ssim'] for h in run['history']] for _, run in cell]
                 steps = [run['history'][int(np.argmax(c))]['step'] // 1000
-                         for c, (_, run) in zip(curves, sorted(
-                             runs[model, condition, acceleration, n].items()))]
+                         for c, (_, run) in zip(curves, cell)]
                 fall = np.mean([max(c) - c[-1] for c in curves])
                 ax.barh(y, fall, height=0.62, color=color)
                 ax.annotate(f"{fall:.3f}, best at {', '.join(f'{s}k' for s in steps)}",
                             (fall, y), xytext=(3, 0), textcoords='offset points', va='center',
-                            fontsize=6.5, color=color)
-            ax.set_yticks(range(len(NETS)), [text for _, text, _, _ in NETS])
-            ax.invert_yaxis()
+                            fontsize=7)
+            ax.set_yticks(range(len(nets)), [text for _, text, _, _ in nets])
+            ax.set_ylim(len(nets) - 0.4, -0.6)
             ax.tick_params(axis='y', length=0)
             ax.locator_params(axis='x', nbins=4)
             if row == 0:
                 ax.set_title(svf.subjects(n))
-        axes[row, 0].set_xlim(0, 3.2 * max(p.get_width() for ax in axes[row] for p in ax.patches))
-        axes[row, 0].set_ylabel(f'{NAMES[model]}\n{acceleration}×')
+        axes[row, 0].set_xlim(0, 3.4 * max(p.get_width() for ax in axes[row] for p in ax.patches))
+        axes[row, 0].set_ylabel(NAMES[model].replace(' ', '\n') + f', {acceleration}×')
     fig.supxlabel('Validation SSIM lost between the best evaluation and the last step', y=0.02,
                   fontsize=7.5)
-    svf.save(fig, f'{out}/diagnostics', 'overfitting')
+    svf.save(fig, out, 'overfitting')
     plt.close(fig)
 
 
-def fig_full_data(runs, data_dir, out):
-    """
-    All training subjects: each augmentation's validation SSIM against no augmentation's at the
-    same step, over the training, with the passes over the training slices the steps make.
-    """
+def fig_full_data(runs, out, nets):
+    """All training subjects: each augmentation's validation SSIM against no augmentation's at
+    the same step, over the training."""
     plt = svf.paper_style()
     n = N_SUBJECTS[-1]
     fig, axes = plt.subplots(2, 2, figsize=(svf.COL2, 3.9), sharex=True,
                              gridspec_kw=dict(wspace=0.28, hspace=0.24))
     for ax, (model, acceleration) in zip(axes.ravel(), CELLS):
         none = runs[model, 'none', acceleration, n][0]['history']
-        ax.axhline(0, color=svf.NONE_COLOR, lw=1.2, label=NETS[0][1])
-        for condition, text, color, marker in AUGMENTED:
+        ax.axhline(0, color=svf.NONE_COLOR, lw=1.2)
+        for condition, text, color, marker in nets[1:]:
             history = runs[model, condition, acceleration, n][0]['history']
             ax.plot([h['step'] / 1000 for h in history],
                     [h['val_ssim'] - h0['val_ssim'] for h, h0 in zip(history, none)], '-',
                     marker=marker, color=color, ms=3.2, lw=1.2, mec='white', mew=0.4, label=text)
-        ax.set_title(f'{NAMES[model]}, {acceleration}×', loc='left', fontsize=7.5)
+        ax.set_title(f'{NAMES[model]}, {acceleration}×')
         ax.xaxis.set_major_locator(plt.MultipleLocator(4))
         svf.grid(ax, 'y')
-    axes[0, 0].legend(loc='lower left', ncol=len(NETS), bbox_to_anchor=(0.0, 1.14),
-                      handletextpad=0.4, columnspacing=1.2)
     fig.supxlabel('Training steps [thousands]', y=0.0, fontsize=7.5)
-    fig.supylabel('Validation SSIM against no augmentation', x=0.02, fontsize=7.5)
-    files = scans('train', data_dir)
-    scan_slices = len(example(data_dir, CONTRASTS[0][0], 'train')[1])
-    passes = lambda m: TRAIN['max_steps'] * TRAIN['batch'] / (
-        m * scan_slices * sum(map(len, files.values())) / len(files))
-    fig.text(0.9, -0.04, f"{TRAIN['max_steps']} steps of {TRAIN['batch']} slices pass "
-             + ', '.join(f'{passes(m):.0f} times over {svf.subjects(m)}' for m in N_SUBJECTS),
-             ha='right', va='top', color=svf.REF_TEXT)
-    svf.save(fig, f'{out}/diagnostics', 'full_data')
+    fig.supylabel(named_or_legend(fig, axes[0, 0], 'Validation SSIM against no augmentation',
+                                  nets[1:]), x=0.02, fontsize=7.5)
+    svf.save(fig, out, 'full_data')
     plt.close(fig)
 
 
 def fig_long(runs, out, acceleration=8):
     """
     All training subjects over five times the grid's steps: the validation SSIM without
-    augmentation and with Augmentrum, with each run's test SSIM. Drawn once the runs are scored.
+    augmentation and with Augmentrum, each run's test SSIM at its end, and a dotted line where
+    the grid's runs stop. Drawn once the runs are scored.
     """
     n = N_SUBJECTS[-1]
-    nets = (NETS[0], NETS[3])
     if not all(test_ssim(runs, model, c, acceleration, n) for model in MODELS
-               for c, _, _, _ in nets):
+               for c, _, _, _ in MAIN):
         return
     plt = svf.paper_style()
     fig, axes = plt.subplots(1, len(MODELS), figsize=(svf.COL2, 2.5),
-                             gridspec_kw=dict(wspace=0.28))
+                             gridspec_kw=dict(wspace=0.4))
     for ax, model in zip(axes, MODELS):
-        for condition, text, color, _ in nets:
+        ends = []
+        for condition, text, color, _ in MAIN:
             run = runs[model, condition, acceleration, n][0]
-            ax.plot([h['step'] / 1000 for h in run['history']],
-                    [h['val_ssim'] for h in run['history']], color=color, lw=1.2,
-                    label=f"{text}, test SSIM {run['ssim'].mean():.4f}")
+            steps = [h['step'] / 1000 for h in run['history']]
+            ax.plot(steps, [h['val_ssim'] for h in run['history']], color=color, lw=1.2,
+                    label=text)
+            ends.append((run['history'][-1]['val_ssim'], f"Test {run['ssim'].mean():.3f}", color))
         ax.axvline(TRAIN['max_steps'] / 1000, color=svf.REF, lw=0.8, ls=':')
-        ax.set_title(f'{NAMES[model]}, {acceleration}×', loc='left', fontsize=7.5)
+        ax.set_xlim(0, steps[-1])
+        low, high = ax.get_ylim()
+        svf.side_labels(ax, ends, 1.02 * steps[-1], 0.09 * (high - low))
+        ax.set_title(f'{NAMES[model]}, {acceleration}×')
         ax.set_ylabel('Validation SSIM')
-        ax.legend(loc='lower right', handlelength=1.2)
         svf.grid(ax, 'y')
+    axes[0].legend(loc='lower right')
     fig.supxlabel('Training steps [thousands]', y=-0.04, fontsize=7.5)
-    fig.text(0.9, -0.1, f'Trained on {svf.subjects(n)}, one training seed; dotted: where the '
-             "grid's runs end", ha='right', va='top', color=svf.REF_TEXT)
-    svf.save(fig, f'{out}/diagnostics', 'long_training')
+    svf.save(fig, out, 'long_training')
+    plt.close(fig)
+
+
+def registered(images, target):
+    """Images (slices, H, W) moved by whole pixels onto *target*, slice by slice, to where their
+    phase correlation peaks."""
+    cross = torch.fft.fft2(target) * torch.fft.fft2(images).conj()
+    peak = torch.fft.ifft2(cross / cross.abs().clamp_min(1e-12)).real.flatten(1).argmax(1)
+    width = images.shape[-1]
+    return torch.stack([torch.roll(image, (int(p) // width, int(p) % width), (0, 1))
+                        for image, p in zip(images, peak)])
+
+
+def repeats(data_dir):
+    """
+    What the noise of a single repetition does to the SSIM, on the test subjects' fully sampled
+    scans: per contrast, the SSIM of a repetition against another one of the same scan, and
+    against the mean of the others (magnitudes, each moved onto it by whole pixels), each the
+    mean over the test subjects. {contrast: (another repetition, the others' mean)}
+    """
+    levels = {}
+    for key, text in CONTRASTS:
+        rows = []
+        for paths in scans('test', data_dir).values():
+            scaled = []
+            for path in paths:
+                if not os.path.basename(path).split('_')[1].startswith(key[:-2]):
+                    continue
+                with h5py.File(path, 'r') as f:
+                    scaled.append((rss(ifft2c(torch.from_numpy(f['kspace'][:]))),
+                                   float(f.attrs['max'])))
+            pairs, means = [], []
+            for i, (target, top) in enumerate(scaled):
+                others = [registered(image, target) / top
+                          for j, (image, _) in enumerate(scaled) if j != i]
+                pairs += [float(ssim(other, target / top).mean()) for other in others]
+                means.append(float(ssim(torch.stack(others).mean(0), target / top).mean()))
+            rows.append((np.mean(pairs), np.mean(means)))
+        levels[text] = tuple(np.mean(rows, 0))
+    return levels
+
+
+def fig_repeats(runs, grid_dir, data_dir, out, model='varnet'):
+    """
+    Where the scores stand, per contrast and acceleration: the test SSIM of the zero-filled
+    input and of *model* trained on all subjects without augmentation and with Augmentrum,
+    against two levels the scans set themselves, the SSIM of another repetition of the same
+    slice and of the mean of the other repetitions (see "repeats"). Also as a table (CSV).
+    """
+    plt = svf.paper_style()
+    n = N_SUBJECTS[-1]
+    levels = repeats(data_dir)
+    table = [dict(contrast=text, another_repetition=pair, mean_of_the_others=mean)
+             for text, (pair, mean) in levels.items()]
+    fig, axes = plt.subplots(1, len(CENTRE), figsize=(svf.COL2, 2.6), sharey=True,
+                             gridspec_kw=dict(wspace=0.08))
+    for ax, acceleration in zip(axes, CENTRE):
+        cfg = dict(model=model, condition='none', acceleration=acceleration, n_subjects=n, seed=0)
+        with open(os.path.join(grid_dir, 'runs', run_id(cfg), 'test.csv')) as f:
+            rows = list(csv.DictReader(f))
+        for x, (key, text) in enumerate(CONTRASTS):
+            pair, mean = levels[text]
+            ax.plot([x - 0.36, x + 0.36], [mean] * 2, color=svf.INK, lw=1.2,
+                    label='Mean of repetitions')
+            ax.plot([x - 0.36, x + 0.36], [pair] * 2, color=svf.INK, lw=1.2, ls=svf.DASH,
+                    label='Another repetition')
+            zero = np.mean([float(r['input_ssim']) for r in rows
+                            if r['scan'].split('_')[1].startswith(key[:-2])])
+            ax.plot(x - 0.2, zero, 'x', color=svf.REF_TEXT, ms=4.5, mew=1.2, label='Zero-filled')
+            table[x][f'zero_filled_acc{acceleration}'] = zero
+            for dx, (condition, label, color, marker) in zip((0.0, 0.2), MAIN):
+                score = runs[model, condition, acceleration, n][0]['contrasts'][text]['ssim']
+                ax.plot(x + dx, score.mean(), marker, color=color, ms=4.5, mec='white', mew=0.4,
+                        label=label)
+                table[x][f'{condition}_acc{acceleration}'] = score.mean()
+        ax.set_xticks(range(len(CONTRASTS)), [text for _, text in CONTRASTS])
+        ax.set_title(f'{NAMES[model]}, {acceleration}×')
+        svf.grid(ax, 'y')
+    axes[0].set_ylabel('Test SSIM')
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles[:5], labels[:5], loc='lower center', bbox_to_anchor=(0.5, 0.95), ncol=5)
+    svf.save(fig, out, 'repeat_scans')
+    svs.write_curve(table, os.path.join(out, 'repeat_scans.csv'))
     plt.close(fig)
 
 
 @torch.no_grad()
-def fig_reconstructions(runs, grid_dir, data_dir, out, model='varnet', acceleration=8, n=1,
+def fig_reconstructions(runs, grid_dir, data_dir, out, nets, model='varnet', acceleration=8, n=1,
                         size=64):
     """
     A test slice of every contrast as each condition's network reconstructs it (*model* trained
-    on *n* subjects, the first training seed): the middle slices of the test subject whose SSIM,
+    on *n* subjects, the first training seed): the slice "SLICE" of the test subject whose SSIM,
     averaged over the conditions, is the median. Per contrast, above, the window of *size* pixels
     in which the zero-filled input errs most and, below, the fully sampled image with that window
     beside every image's absolute error on one scale, with the slice's SSIM.
     """
     plt = svf.paper_style()
-    cell = [(c, text, color) for c, text, color, _ in NETS
-            if 0 in runs.get((model, c, acceleration, n), {})]
+    cell = [(c, text) for c, text, _, _ in nets if 0 in runs.get((model, c, acceleration, n), {})]
     if not cell:
         return
-    order = np.argsort(np.mean([runs[model, c, acceleration, n][0]['ssim'] for c, _, _ in cell], 0))
+    order = np.argsort(np.mean([runs[model, c, acceleration, n][0]['ssim'] for c, _ in cell], 0))
     subject = sorted(scans('test', data_dir))[order[len(order) // 2]]
-    nets = []
-    for condition, _, _ in cell:
+    networks = []
+    for condition, _ in cell:
         cfg = dict(model=model, condition=condition, acceleration=acceleration, n_subjects=n,
                    seed=0)
-        nets.append(build(model))
-        nets[-1].load_state_dict(torch.load(os.path.join(grid_dir, 'runs', run_id(cfg), 'best.pt'),
-                                            map_location='cpu'))
-    columns = [('Fully sampled', svf.INK), ('Zero-filled', svf.REF_TEXT)] + [
-        (text, color) for _, text, color in cell]
+        networks.append(build(model))
+        networks[-1].load_state_dict(torch.load(
+            os.path.join(grid_dir, 'runs', run_id(cfg), 'best.pt'), map_location='cpu'))
+    columns = ['Fully sampled', 'Zero-filled'] + [text for _, text in cell]
+    side = min(svf.COL2 / (len(columns) + 0.6), 8.6 / (2 * len(CONTRASTS)))
     fig, axes = plt.subplots(2 * len(CONTRASTS), len(columns),
-                             figsize=(svf.COL2, 2 * len(CONTRASTS) / len(columns) * svf.COL2 + 0.4),
+                             figsize=(len(columns) * side, 2 * len(CONTRASTS) * side),
                              gridspec_kw=dict(wspace=0.03, hspace=0.03))
     for block, (contrast, label) in enumerate(CONTRASTS):
         name, k, lines = example(data_dir, contrast, 'test', subject)
-        z = len(k) // 2
         rng = np.random.default_rng(zlib.crc32(name.encode()))
-        k0, mask, centre, target = (x[z:z + 1] for x in measure(ifft2c(k), [lines] * len(k),
-                                                                acceleration, rng))
-        images = [target[0], rss(ifft2c(k0))[0]] + [net(k0, mask, centre)[0] for net in nets]
+        k0, mask, centre, target = (x[SLICE:SLICE + 1] for x in measure(
+            ifft2c(k), [lines] * len(k), acceleration, rng))
+        images = [target[0], rss(ifft2c(k0))[0]] + [net(k0, mask, centre)[0] for net in networks]
         errors = [(image - target[0]).abs() for image in images]
         worst = F.avg_pool2d(errors[1][None, None], size, stride=8)[0, 0]
         r, c = (8 * int(i) for i in np.unravel_index(int(worst.argmax()), worst.shape))
         vmax = float(target.quantile(0.999))
         e_max = max(float(e.quantile(0.999)) for e in errors[2:])
         above, below = axes[2 * block], axes[2 * block + 1]
-        for col, ((text, color), image, error) in enumerate(zip(columns, images, errors)):
+        for col, (text, image, error) in enumerate(zip(columns, images, errors)):
             show(above[col], image[r:r + size, c:c + size], vmax)
             if block == 0:
-                above[col].set_title(text, color=color, fontweight='bold', fontsize=6.5, pad=3)
+                above[col].set_title(text, fontsize=7)
             if col:
                 show(below[col], 100 * error / vmax, 100 * e_max / vmax, cmap='magma')
-                below[col].text(0.04, 0.04, f'SSIM {float(ssim(image[None], target)):.3f}',
-                                transform=below[col].transAxes, color='white', fontsize=6.5)
+                note(below[col], f'SSIM {float(ssim(image[None], target)):.3f}', 'bottom')
         show(below[0], target[0], vmax)
         below[0].add_patch(plt.Rectangle((c, r), size, size, fill=False, ec='white', lw=0.7))
         above[0].set_ylabel(f'{label}\nenlarged')
@@ -1391,37 +1889,69 @@ def fig_reconstructions(runs, grid_dir, data_dir, out, model='varnet', accelerat
         box = below[-1].get_position()
         bar = fig.colorbar(below[-1].images[0],
                            cax=fig.add_axes([box.x1 + 0.012, box.y0, 0.012, box.height]))
-        bar.set_label('Error [% of the maximum]', fontsize=6.5)
-        bar.ax.tick_params(labelsize=6.5, length=2)
-    fig.text(0.5, 0.095, f'{NAMES[model]}, {acceleration}×, trained on {svf.subjects(n)}; test '
-             f'subject {subject}, middle slices', ha='center', va='top', color=svf.REF_TEXT)
-    svf.save(fig, f'{out}/examples', f'reconstructions_{model}_acc{acceleration}_n{n}')
+        bar.set_label('Error [% of the maximum]', fontsize=7)
+        bar.ax.tick_params(labelsize=7, length=2)
+    svf.save(fig, out, f'reconstructions_{model}_acc{acceleration}_n{n}')
     plt.close(fig)
 
 
 def figures(args):
-    """The qualitative figures and, of the runs 'test' has scored, the grid's."""
+    """
+    The qualitative figures and, of the runs 'test' has scored, the grid's: the main set
+    (showcase, gallery, tsne, ablation, diagnostics, examples) with no augmentation and
+    Augmentrum, and under comparison the same with MRAugment and what else names it.
+    """
     torch.manual_seed(0)
-    for fig in (fig_conditions, fig_transforms, fig_example, fig_interpolation, fig_noise,
-                fig_recipes):
-        fig(args.data_dir, args.figures)
+    data, at = args.data_dir, lambda folder: os.path.join(args.figures, folder)
+    fig_transforms(data, at('showcase'))
+    fig_example(data, at('showcase'))
+    fig_interpolation(data, at('showcase'), READINGS)
+    fig_noise(data, at('showcase'), READINGS)
+    for name, rows, headers, view in (
+            ('transforms', GALLERY, ('Weak', 'Medium', 'Strong'), 'image'),
+            ('transforms_phase', GALLERY, ('Weak', 'Medium', 'Strong'), 'phase'),
+            ('transforms_kspace', GALLERY, ('Weak', 'Medium', 'Strong'), 'kspace'),
+            ('flips_turns', TURNS, ('', '', ''), 'image')):
+        fig_gallery(data, at('gallery'), name, rows, headers, view)
+    for fig in (fig_draws, fig_readings, fig_undersampling, fig_slices):
+        fig(data, at('gallery'))
+    sets = slice_sets(data)
+    fig_tsne_recipes(sets, at('tsne'))
+    fig_tsne_selected(sets, 'augmentrum', at('tsne'), 'augmentrum')
+    fig_tsne_selected(sets, 'augmentrum-wide', at('tsne'), 'wide_ranges')
+    for fig in (fig_tsne_contrasts, fig_tsne_perplexity, fig_tsne_layout, fig_tsne_coverage):
+        fig(sets, at('tsne'))
+
     runs = grid_runs(args.out)
-    for fig in (fig_subjects, fig_gain, fig_versus, fig_scores, grid_table, fig_overfitting):
-        fig(runs, args.figures)
-    fig_full_data(runs, args.data_dir, args.figures)
-    for acceleration in CENTRE:
-        fig_training(runs, acceleration, args.figures)
-    for model, acceleration in CELLS:
-        fig_contrasts(runs, model, acceleration, args.figures)
-    for model in MODELS:
-        for n in N_SUBJECTS:
-            fig_reconstructions(runs, args.out, args.data_dir, args.figures, model, n=n)
     more = {part: grid_runs(os.path.join(args.more, part))
             for part in ('long', 'ladder', 'transforms')}
-    fig_rows({**runs, **more['ladder']}, RANGES, N_SUBJECTS, 'ranges', args.figures)
+    for nets, ablation, diagnostics, examples in (
+            (MAIN, at('ablation'), at('diagnostics'), at('examples')),
+            (NETS, at('comparison'), at('comparison'), at('comparison'))):
+        for fig in (fig_subjects, fig_gain, fig_scores, grid_table):
+            fig(runs, ablation, nets)
+        for model, acceleration in CELLS:
+            fig_contrasts(runs, model, acceleration, ablation, nets)
+        fig_overfitting(runs, diagnostics, nets)
+        fig_full_data(runs, diagnostics, nets)
+        for acceleration in CENTRE:
+            fig_training(runs, acceleration, diagnostics, nets)
+        for model in MODELS:
+            for n in N_SUBJECTS:
+                fig_reconstructions(runs, args.out, data, examples, nets, model, n=n)
+    fig_repeats(runs, args.out, data, at('diagnostics'))
+    fig_long(more['long'], at('diagnostics'))
+    fig_rows({**runs, **more['ladder']}, RANGES, N_SUBJECTS, 'ranges', at('ablation'))
+
+    fig_conditions(data, at('comparison'), NETS)
+    fig_recipes(data, at('comparison'))
+    fig_interpolation(data, at('comparison'), TOOL_READINGS)
+    fig_noise(data, at('comparison'), TOOL_READINGS)
+    fig_versus(runs, at('comparison'))
+    fig_rows({**runs, **more['ladder']}, (NETS[1][:3],) + RANGES, N_SUBJECTS, 'ranges',
+             at('comparison'))
     fig_rows({**runs, **more['transforms']}, SINGLE, N_SUBJECTS[:2], 'single_transforms',
-             args.figures)
-    fig_long(more['long'], args.figures)
+             at('comparison'))
 
 
 #**********#
