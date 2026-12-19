@@ -1463,10 +1463,10 @@ def fig_against_subjects(runs, out, name, panels):
 def fig_families(runs, out, acceleration=8):
     """
     Every scored condition of the ablation against the training subjects, a panel per family
-    with no augmentation in each: the test SSIM, mean over the test subjects with a +-SE band.
-    The axis spans the augmented networks, which no augmentation leaves where subjects are few.
+    with no augmentation in each: the test SSIM, mean over the test subjects. The axis spans the
+    augmented networks, which no augmentation leaves where subjects are few.
     """
-    scores = {c: scored(runs, c, acceleration)
+    scores = {c: {n: v.mean(keepdims=True) for n, v in scored(runs, c, acceleration).items()}
               for c in ['none'] + [c for _, members in FAMILIES for c, _ in members]}
     sizes = list(scores['none'])
     groups = [(family, [(c, text, *style) for (c, text), style in zip(members, svf.VARIANT_STYLE)
@@ -1816,29 +1816,26 @@ def fig_long(runs, out, acceleration=8):
     the grid's runs stop. Drawn once the runs are scored.
     """
     n = N_SUBJECTS[-1]
-    if not all(test_ssim(runs, model, c, acceleration, n) for model in MODELS
-               for c, _, _, _ in MAIN):
+    if not all(test_ssim(runs, MODEL, c, acceleration, n) for c, _, _, _ in MAIN):
         return
     plt = svf.paper_style()
-    fig, axes = plt.subplots(1, len(MODELS), figsize=(svf.COL2, 2.5),
-                             gridspec_kw=dict(wspace=0.4))
-    for ax, model in zip(axes, MODELS):
-        ends = []
-        for condition, text, color, _ in MAIN:
-            run = runs[model, condition, acceleration, n][0]
-            steps = [h['step'] / 1000 for h in run['history']]
-            ax.plot(steps, [h['val_ssim'] for h in run['history']], color=color, lw=1.2,
-                    label=text)
-            ends.append((run['history'][-1]['val_ssim'], f"Test {run['ssim'].mean():.3f}", color))
-        ax.axvline(TRAIN['max_steps'] / 1000, color=svf.REF, lw=0.8, ls=':')
-        ax.set_xlim(0, steps[-1])
-        low, high = ax.get_ylim()
-        svf.side_labels(ax, ends, 1.02 * steps[-1], 0.09 * (high - low))
-        ax.set_title(f'{NAMES[model]}, {acceleration}×')
-        ax.set_ylabel('Validation SSIM')
-        svf.grid(ax, 'y')
-    axes[0].legend(loc='lower right')
-    fig.supxlabel('Training steps [thousands]', y=-0.04, fontsize=7.5)
+    fig, ax = plt.subplots(figsize=(svf.COL1 + 0.6, 2.5))
+    fig.subplots_adjust(right=0.8)
+    ends = []
+    for condition, text, color, _ in MAIN:
+        run = runs[MODEL, condition, acceleration, n][0]
+        steps = [h['step'] / 1000 for h in run['history']]
+        ax.plot(steps, [h['val_ssim'] for h in run['history']], color=color, lw=1.2, label=text)
+        ends.append((run['history'][-1]['val_ssim'], f"Test {run['ssim'].mean():.3f}", color))
+    ax.axvline(TRAIN['max_steps'] / 1000, color=svf.REF, lw=0.8, ls=':')
+    ax.set_xlim(0, steps[-1])
+    low, high = ax.get_ylim()
+    svf.side_labels(ax, ends, 1.02 * steps[-1], 0.09 * (high - low))
+    ax.set_title(f'{svf.subjects(n)}, {acceleration}×')
+    ax.set_xlabel('Training steps [thousands]')
+    ax.set_ylabel('Validation SSIM')
+    svf.grid(ax, 'y')
+    ax.legend(loc='lower right')
     svf.save(fig, out, 'long_training')
     plt.close(fig)
 
@@ -1916,7 +1913,7 @@ def fig_repeats(runs, grid_dir, data_dir, out, model='varnet'):
                         label=label)
                 table[x][f'{condition}_acc{acceleration}'] = score.mean()
         ax.set_xticks(range(len(CONTRASTS)), [text for _, text in CONTRASTS])
-        ax.set_title(f'{NAMES[model]}, {acceleration}×')
+        ax.set_title(f'{acceleration}× acceleration')
         svf.grid(ax, 'y')
     axes[0].set_ylabel('Test SSIM')
     handles, labels = axes[0].get_legend_handles_labels()
@@ -1990,7 +1987,8 @@ def figures(args):
     """
     The qualitative figures and, of the runs 'test' has scored, the grid's: the main set
     (showcase, gallery, tsne, ablation, diagnostics, examples) with no augmentation and
-    Augmentrum, and under comparison the same with MRAugment and what else names it.
+    Augmentrum for the network "MODEL", under networks both networks side by side, and under
+    comparison the same with MRAugment and what else names it.
     """
     torch.manual_seed(0)
     data, at = args.data_dir, lambda folder: os.path.join(args.figures, folder)
@@ -2016,23 +2014,31 @@ def figures(args):
     runs = grid_runs(args.out)
     more = {part: grid_runs(os.path.join(args.more, part))
             for part in ('long', 'ladder', 'transforms')}
-    for nets, ablation, diagnostics, examples in (
-            (MAIN, at('ablation'), at('diagnostics'), at('examples')),
-            (NETS, at('comparison'), at('comparison'), at('comparison'))):
+    fig_against_subjects(runs, at('showcase'), 'headline',
+                         [(f'{acceleration}× acceleration', acceleration, None)
+                          for acceleration in CENTRE])
+    fig_against_subjects(runs, at('ablation'), 'contrasts',
+                         [(f'{text}, 8×', 8, text) for _, text in CONTRASTS])
+    fig_families({**runs, **more['ladder']}, at('ablation'))
+    grid_table(runs, at('ablation'), MAIN)
+    fig_long(more['long'], at('diagnostics'))
+    fig_repeats(runs, args.out, data, at('diagnostics'))
+    for n in N_SUBJECTS:
+        fig_reconstructions(runs, args.out, data, at('examples'), MAIN, n=n)
+
+    for nets, folder in ((MAIN, at('networks')), (NETS, at('comparison'))):
         for fig in (fig_subjects, fig_gain, fig_scores, grid_table):
-            fig(runs, ablation, nets)
+            fig(runs, folder, nets)
         for model, acceleration in CELLS:
-            fig_contrasts(runs, model, acceleration, ablation, nets)
-        fig_overfitting(runs, diagnostics, nets)
-        fig_full_data(runs, diagnostics, nets)
+            fig_contrasts(runs, model, acceleration, folder, nets)
+        fig_overfitting(runs, folder, nets)
+        fig_full_data(runs, folder, nets)
         for acceleration in CENTRE:
-            fig_training(runs, acceleration, diagnostics, nets)
+            fig_training(runs, acceleration, folder, nets)
         for model in MODELS:
             for n in N_SUBJECTS:
-                fig_reconstructions(runs, args.out, data, examples, nets, model, n=n)
-    fig_repeats(runs, args.out, data, at('diagnostics'))
-    fig_long(more['long'], at('diagnostics'))
-    fig_rows({**runs, **more['ladder']}, RANGES, N_SUBJECTS, 'ranges', at('ablation'))
+                fig_reconstructions(runs, args.out, data, folder, nets, model, n=n)
+    fig_rows({**runs, **more['ladder']}, RANGES, N_SUBJECTS, 'ranges', at('networks'))
 
     fig_conditions(data, at('comparison'), NETS)
     fig_recipes(data, at('comparison'))
