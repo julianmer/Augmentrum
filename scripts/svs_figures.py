@@ -651,7 +651,7 @@ def family_panels(R, draw, xlabel, ylabel, name, label_x, band=None, xlog=False,
             ax.set_xlabel(xlabel)
     for ax in axes[:, 0]:
         ax.set_ylabel(ylabel)
-    fig.tight_layout(rect=(0, 0, 1, 0.94), h_pad=0.7, w_pad=0.3)
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.28 / fig.get_figheight()), h_pad=0.7, w_pad=0.3)
     save(fig, R.args.out, name)
     plt.close(fig)
 
