@@ -48,6 +48,7 @@ import svs_figures as svf
 DATA_DIR = 'data/m4raw'
 OUT = 'results/m4raw/ablation'
 MORE = 'results/m4raw/ablation2'            # the second ablation: long, ladder and transforms
+RULE = 'results/m4raw/ablation3'            # the third: every run trained until it stops improving
 
 N_SUBJECTS = (1, 13, 128)                   # 1 %, 10 % and all of the training subjects
 VAL_SUBJECTS = 3                            # of the 30 validation subjects, scored while training
@@ -634,8 +635,10 @@ SINGLE = (NETS[1][:3], NETS[2][:3]) + tuple(
     (f'only-{kind}', f'{text} alone', svf.BEST_SINGLE_COLOR) for kind, text in (
         ('flips', 'Flips'), ('quarters', 'Quarter turns'), ('translation', 'Translation'),
         ('rotation', 'Rotation'), ('zoom', 'Scaling'), ('shear', 'Shearing')))
-#: the result figures' network, and the ablation's families: (family, its conditions and labels)
+#: the result figures' network, their scores' axis labels, and the ablation's families: (family,
+#: its conditions and labels)
 MODEL = 'varnet'
+LABELS = {'ssim': 'Test SSIM', 'psnr': 'Test PSNR [dB]'}
 FAMILIES = (('Ranges', (('augmentrum', 'Augmentrum'), ('augmentrum-x2', 'Ranges ×2'),
                         ('augmentrum-x4', 'Ranges ×4'), ('augmentrum-wide', 'Wide ranges'))),
             ('Rigid moves', (('single-shift', 'Shift'), ('single-rotation', 'Rotation'),
@@ -1416,13 +1419,13 @@ def fig_subjects(runs, out, nets):
     plt.close(fig)
 
 
-def scored(runs, condition, acceleration, contrast=None):
-    """A condition's test SSIM with the network "MODEL" {training subjects: per test subject, the
-    mean over the training seeds}, over all scans or one contrast's."""
+def scored(runs, condition, acceleration, contrast=None, score='ssim'):
+    """A condition's test *score* with the network "MODEL" {training subjects: per test subject,
+    the mean over the training seeds}, over all scans or one contrast's."""
     scores = {}
     for (model, c, a, n), cell in runs.items():
         if (model, c, a) == (MODEL, condition, acceleration):
-            seeds = [run['contrasts'][contrast]['ssim'] if contrast else run['ssim']
+            seeds = [run['contrasts'][contrast][score] if contrast else run[score]
                      for run in cell.values()]
             if all(map(len, seeds)):
                 scores[n] = np.mean(seeds, 0)
@@ -1436,22 +1439,27 @@ def subject_line(ax, sizes, scores, color, marker, **kw):
                          marker, **kw)
 
 
-def fig_against_subjects(runs, out, name, panels):
-    """The test SSIM against the training subjects without augmentation and with Augmentrum
-    (mean over the test subjects, band +-SE), a panel per (title, acceleration, contrast or
-    None for all scans) of *panels*."""
+def fig_against_subjects(runs, out, name, panels, acceleration=8):
+    """The test scores against the training subjects without augmentation and with Augmentrum
+    (mean over the test subjects, band +-SE), a panel per (title, score, contrast or None for
+    all scans) of *panels*, on one axis where they show one score. Drawn once runs are scored."""
+    lines = [[scored(runs, condition, acceleration, contrast, score) for condition, *_ in MAIN]
+             for _, score, contrast in panels]
+    sizes = sorted({n for panel in lines for scores in panel for n in scores})
+    if not sizes:
+        return
     plt = svf.paper_style()
-    fig, axes = plt.subplots(1, len(panels), figsize=(svf.COL2, 2.55), sharey=True)
-    for ax, (title, acceleration, contrast) in zip(axes, panels):
-        sizes = list(scored(runs, 'none', acceleration))
-        for condition, _, color, marker in MAIN:
-            subject_line(ax, sizes, scored(runs, condition, acceleration, contrast), color,
-                         marker)
+    shared = len({score for _, score, _ in panels}) == 1
+    fig, axes = plt.subplots(1, len(panels), figsize=(svf.COL2, 2.55), sharey=shared)
+    for ax, (title, score, _), panel in zip(axes, panels, lines):
+        for scores, (_, _, color, marker) in zip(panel, MAIN):
+            subject_line(ax, sizes, scores, color, marker)
         ax.set_xticks(range(len(sizes)), sizes)
         ax.set_xlabel('Training subjects')
         ax.set_title(title)
+        if ax is axes[0] or not shared:
+            ax.set_ylabel(f'{LABELS[score]}, {acceleration}×\nbetter →')
         svf.grid(ax, 'y')
-    axes[0].set_ylabel('Test SSIM\nbetter →')
     handles = [plt.Line2D([], [], color=color, marker=marker, lw=1.2, ms=3.4, mec='white',
                           mew=0.4, label=text) for _, text, color, marker in MAIN]
     fig.legend(handles=handles, loc='upper center', ncol=2, bbox_to_anchor=(0.5, 1.0))
@@ -1464,24 +1472,31 @@ def fig_families(runs, out, acceleration=8):
     """
     Every scored condition of the ablation against the training subjects, a panel per family
     with no augmentation in each: the test SSIM, mean over the test subjects. The axis spans the
-    augmented networks, which no augmentation leaves where subjects are few.
+    augmented networks, which no augmentation leaves where subjects are few; a line that ends
+    before the last size is led to its label. Drawn once runs are scored.
     """
     scores = {c: {n: v.mean(keepdims=True) for n, v in scored(runs, c, acceleration).items()}
               for c in ['none'] + [c for _, members in FAMILIES for c, _ in members]}
-    sizes = list(scores['none'])
+    sizes = sorted({n for s in scores.values() for n in s})
     groups = [(family, [(c, text, *style) for (c, text), style in zip(members, svf.VARIANT_STYLE)
                         if scores[c]]) for family, members in FAMILIES]
+    groups = [group for group in groups if group[1]]
+    if not groups or not scores['none']:
+        return
     means = [v.mean() for c, s in scores.items() if c != 'none' for v in s.values()]
-    low, high = min(means), max(means + [scores['none'][sizes[-1]].mean()])
+    low, high = min(means), max(means + [list(scores['none'].values())[-1].mean()])
+    end = len(sizes) - 0.85
 
     def draw(ax, condition, color, marker):
-        return subject_line(ax, sizes, scores[condition], color, marker, ms=3, lw=1.1)
+        last = subject_line(ax, sizes, scores[condition], color, marker, ms=3, lw=1.1)
+        ax.plot([sizes.index(max(scores[condition])) + 0.15, end], [last] * 2, color=color,
+                lw=0.6, zorder=2)
+        return last
     svf.family_panels(argparse.Namespace(args=argparse.Namespace(out=out)), draw,
                       'Training subjects', f'Test SSIM, {acceleration}×', 'families',
                       len(sizes) - 0.4, xlim=(-0.4, len(sizes) - 0.6), xticks=range(len(sizes)),
-                      xticklabels=sizes, label_from=len(sizes) - 0.85,
-                      ylim=(low - 0.1 * (high - low), high + 0.1 * (high - low)),
-                      groups=[group for group in groups if group[1]])
+                      xticklabels=sizes, label_from=end,
+                      ylim=(low - 0.1 * (high - low), high + 0.1 * (high - low)), groups=groups)
 
 
 def strips(runs, out, name, conditions, against, ylabel):
@@ -1934,7 +1949,7 @@ def fig_reconstructions(runs, grid_dir, data_dir, out, nets, model='varnet', acc
     beside every image's absolute error on one scale, with the slice's SSIM.
     """
     plt = svf.paper_style()
-    cell = [(c, text) for c, text, _, _ in nets if 0 in runs.get((model, c, acceleration, n), {})]
+    cell = [(c, text) for c, text, _, _ in nets if 0 in test_ssim(runs, model, c, acceleration, n)]
     if not cell:
         return
     order = np.argsort(np.mean([runs[model, c, acceleration, n][0]['ssim'] for c, _ in cell], 0))
@@ -1985,10 +2000,11 @@ def fig_reconstructions(runs, grid_dir, data_dir, out, nets, model='varnet', acc
 
 def figures(args):
     """
-    The qualitative figures and, of the runs 'test' has scored, the grid's: the main set
+    The qualitative figures and, of the runs 'test' has scored, the grids': the main set
     (showcase, gallery, tsne, ablation, diagnostics, examples) with no augmentation and
-    Augmentrum for the network "MODEL", under networks both networks side by side, and under
-    comparison the same with MRAugment and what else names it.
+    Augmentrum for the network "MODEL", its results from the third ablation; under networks the
+    first grid with both networks side by side, and under comparison the same with MRAugment and
+    what else names it.
     """
     torch.manual_seed(0)
     data, at = args.data_dir, lambda folder: os.path.join(args.figures, folder)
@@ -2014,17 +2030,17 @@ def figures(args):
     runs = grid_runs(args.out)
     more = {part: grid_runs(os.path.join(args.more, part))
             for part in ('long', 'ladder', 'transforms')}
-    fig_against_subjects(runs, at('showcase'), 'headline',
-                         [(f'{acceleration}× acceleration', acceleration, None)
-                          for acceleration in CENTRE])
-    fig_against_subjects(runs, at('ablation'), 'contrasts',
-                         [(f'{text}, 8×', 8, text) for _, text in CONTRASTS])
-    fig_families({**runs, **more['ladder']}, at('ablation'))
-    grid_table(runs, at('ablation'), MAIN)
+    rule = grid_runs(args.rule)
+    fig_against_subjects(rule, at('showcase'), 'headline', [('', 'ssim', None), ('', 'psnr', None)])
+    fig_against_subjects(rule, at('ablation'), 'contrasts',
+                         [(text, 'ssim', text) for _, text in CONTRASTS])
+    fig_families(rule, at('ablation'))
+    grid_table(rule, at('ablation'),
+               [('none',)] + [(c,) for _, members in FAMILIES for c, _ in members])
     fig_long(more['long'], at('diagnostics'))
     fig_repeats(runs, args.out, data, at('diagnostics'))
-    for n in N_SUBJECTS:
-        fig_reconstructions(runs, args.out, data, at('examples'), MAIN, n=n)
+    for n in (1, 16, 128):
+        fig_reconstructions(rule, args.rule, data, at('examples'), MAIN, n=n)
 
     for nets, folder in ((MAIN, at('networks')), (NETS, at('comparison'))):
         for fig in (fig_subjects, fig_gain, fig_scores, grid_table):
@@ -2087,6 +2103,7 @@ def main(argv=None):
     p.add_argument('--data-dir', default=DATA_DIR, help='the unpacked multicoil folders')
     p.add_argument('--out', default=OUT, help="the grid's output")
     p.add_argument('--more', default=MORE, help="the second ablation's output")
+    p.add_argument('--rule', default=RULE, help="the third ablation's output")
     p.add_argument('--figures', default=FIGURES)
 
     args = ap.parse_args(argv)
