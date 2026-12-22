@@ -21,6 +21,7 @@ import csv
 import glob
 import json
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -71,8 +72,42 @@ def grid(ax, axis='both'):
     ax.set_axisbelow(True)
 
 
+SMALL_WORDS = {'a', 'an', 'the', 'and', 'but', 'or', 'nor', 'for', 'so', 'yet', 'as', 'at', 'by',
+               'in', 'of', 'off', 'on', 'per', 'to', 'up', 'via', 'vs'}
+LOWER_WORDS = {'ppm', 'min', 'mm', 'ms', 'px', 'deg', 'xy', 'xz', 'yz'}
+WORDS = re.compile(r"(\$[^$]*\$|\[[^\]]*\])|(?<![^\W_])[^\W\d_]+(?:['’][^\W\d_]+)*")
+
+
+def title(text):
+    """*text* in title case: every word capitalised but the small ones inside it, single letters,
+    unit symbols, words that carry a capital already, and what stands in brackets or in maths."""
+    def word(match):
+        w = match.group()
+        first = not any(c.isalnum() for c in text[:match.start()])
+        if (match.group(1) or w != w.lower() or w in LOWER_WORDS
+                or len(w) == 1 and w not in SMALL_WORDS
+                or w in SMALL_WORDS and not first):
+            return w
+        return w[0].upper() + w[1:]
+    return WORDS.sub(word, text)
+
+
+def title_case(fig):
+    """Every text of *fig* in title case, the tick labels that are words included."""
+    from matplotlib.axis import Axis
+    from matplotlib.text import Text
+    from matplotlib.ticker import FixedFormatter, FuncFormatter
+    for text in fig.findobj(Text):
+        text.set_text(title(text.get_text()))
+    for axis in fig.findobj(Axis):
+        named = axis.get_major_formatter()
+        if isinstance(named, (FixedFormatter, FuncFormatter)):
+            axis.set_major_formatter(FuncFormatter(lambda x, pos, f=named: title(str(f(x, pos)))))
+
+
 def save(fig, out, name):
     os.makedirs(out, exist_ok=True)
+    title_case(fig)
     fig.savefig(os.path.join(out, f'{name}.png'), dpi=200, bbox_inches='tight', facecolor='white')
     fig.savefig(os.path.join(out, f'{name}.pdf'), dpi=600, bbox_inches='tight', facecolor='white')
     print(os.path.join(out, f'{name}.png'))
@@ -828,7 +863,6 @@ def paper_fits(R, n, name, percentiles=(10, 50, 90)):
 
 def paper_ladders(R, name):
     """Stage A: every variant's strength ladder, selection-set MOSAE at 1 and 8 subjects."""
-    import re
     from matplotlib.lines import Line2D
     plt = paper_style()
     with open(os.path.join(S.SCREEN, 'plan.json')) as f:

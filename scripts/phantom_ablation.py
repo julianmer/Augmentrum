@@ -353,6 +353,7 @@ def _save(fig, save_path, name, dpi=200, pdf_dpi=600):
     for the PDF as well, and a higher one, since it is the print target.
     """
     os.makedirs(save_path, exist_ok=True)
+    svf.title_case(fig)
     out = os.path.join(save_path, f'{name}.png')
     fig.savefig(out, dpi=dpi, bbox_inches='tight', facecolor='white')
     fig.savefig(os.path.join(save_path, f'{name}.pdf'), dpi=pdf_dpi,
@@ -1782,7 +1783,7 @@ def plot_trajectory_ablation(results, title, save_path, name, reference=None):
         for r in (0, 1):
             _bare_axes(axes[r][i])
 
-    axes[0][0].set_ylabel('K-space mask', fontsize=7.5)
+    axes[0][0].set_ylabel('k-space mask', fontsize=7.5)
     axes[1][0].set_ylabel('Reconstruction', fontsize=7.5)
     for r in (0, 1):
         axes[r][0].yaxis.set_visible(True)

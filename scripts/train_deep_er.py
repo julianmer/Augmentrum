@@ -2280,7 +2280,9 @@ def figure_style():
 
 
 def save_figure(fig, out: Path, name: str):
+    from svs_figures import title_case
     out.mkdir(parents=True, exist_ok=True)
+    title_case(fig)
     fig.savefig(out / f'{name}.png', dpi=300, bbox_inches='tight', facecolor='white')
     fig.savefig(out / f'{name}.pdf', dpi=600, bbox_inches='tight', facecolor='white')
     print(out / f'{name}.png')
