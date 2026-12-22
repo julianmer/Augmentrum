@@ -1499,6 +1499,64 @@ def fig_families(runs, out, acceleration=8):
                       ylim=(low - 0.1 * (high - low), high + 0.1 * (high - low)), groups=groups)
 
 
+def fig_ablation(runs, out, acceleration=8):
+    """
+    The ablation in one figure, the test SSIM against the training subjects with every line
+    named at its end: above, no augmentation and Augmentrum on each contrast (mean over the test
+    subjects, band +-SE); below, every scored condition on all scans, a panel per family with no
+    augmentation in each, on an axis that spans the augmented networks (see "fig_families").
+    Drawn once runs are scored.
+    """
+    none = ('none', svf.TERSE['none'], svf.NONE_COLOR, 'o')
+    best = (*MAIN[1][:2], *svf.VARIANT_STYLE[0])
+    mean = lambda c: {n: v.mean(keepdims=True) for n, v in scored(runs, c, acceleration).items()}
+    groups = [(family, [(c, text, *style) for (c, text), style in zip(members, svf.VARIANT_STYLE)
+                        if mean(c)]) for family, members in FAMILIES]
+    groups = [group for group in groups if group[1]]
+    sizes = sorted({n for _, members in groups for c, *_ in [none] + members for n in mean(c)})
+    if not groups or not mean('none'):
+        return
+    plt = svf.paper_style()
+    fig, axes = plt.subplots(2, 3, figsize=(svf.COL2, 3.25), sharex=True, sharey='row')
+    end, label_x, rows = len(sizes) - 0.85, len(sizes) - 0.4, ([], [])
+    for ax, (_, contrast) in zip(axes[0], CONTRASTS):
+        rows[0].append((ax, [(subject_line(
+            ax, sizes, scored(runs, condition, acceleration, contrast), color, marker, ms=3,
+            lw=1.1), text, color) for condition, text, color, marker in (none, best)]))
+        ax.set_title(contrast, pad=3)
+    for ax, (family, members) in zip(axes[1], groups):
+        items = []
+        for condition, text, color, marker in [none] + members:
+            last = subject_line(ax, sizes, mean(condition), color, marker, ms=3, lw=1.1)
+            ax.plot([sizes.index(max(mean(condition))) + 0.15, end], [last] * 2, color=color,
+                    lw=0.6, zorder=2)
+            items.append((last, text, color))
+        rows[1].append((ax, items))
+        ax.set_title(family, pad=3)
+    means = [v.mean() for _, members in groups for c, *_ in members for v in mean(c).values()]
+    low, high = min(means), max(means + [list(mean('none').values())[-1].mean()])
+    axes[1, 0].set_ylim(low - 0.1 * (high - low), high + 0.1 * (high - low))
+    axes[0, 0].set_xlim(-0.4, len(sizes) - 0.6)
+    axes[0, 0].set_xticks(range(len(sizes)), sizes)
+    for row, panels in zip(axes, rows):
+        lo, hi = row[0].get_ylim()
+        for ax, items in panels:
+            svf.side_labels(ax, items, label_x, 0.1 * (hi - lo), end)
+            svf.grid(ax, 'y')
+        row[0].set_ylabel(f'{LABELS["ssim"]}, {acceleration}×')
+    for i, ax in enumerate(axes[1]):
+        shown = axes[1 if i < len(groups) else 0, i]
+        shown.xaxis.set_tick_params(labelbottom=True)
+        shown.set_xlabel('Training subjects')
+        if i >= len(groups):
+            ax.axis('off')
+    fig.legend(handles=[plt.Line2D([], [], color=svf.NONE_COLOR, lw=1.1, label='No augmentation')],
+               loc='upper center', bbox_to_anchor=(0.5, 1.0))
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.28 / fig.get_figheight()), h_pad=0.7, w_pad=0.3)
+    svf.save(fig, out, 'ablation')
+    plt.close(fig)
+
+
 def strips(runs, out, name, conditions, against, ylabel):
     """
     What *conditions* (as "NETS") change in the test SSIM against the condition *against*
@@ -1940,19 +1998,21 @@ def fig_repeats(runs, grid_dir, data_dir, out, model='varnet'):
 
 @torch.no_grad()
 def fig_reconstructions(runs, grid_dir, data_dir, out, nets, model='varnet', acceleration=8, n=1,
-                        size=64):
+                        size=64, sizes=None):
     """
     A test slice of every contrast as each condition's network reconstructs it (*model* trained
     on *n* subjects, the first training seed): the slice "SLICE" of the test subject whose SSIM,
-    averaged over the conditions, is the median. Per contrast, above, the window of *size* pixels
-    in which the zero-filled input errs most and, below, the fully sampled image with that window
-    beside every image's absolute error on one scale, with the slice's SSIM.
+    averaged over the conditions and the training sizes *sizes* (*n* alone if none are given, so
+    figures of several sizes can show one subject), is the median. Per contrast, above, the window
+    of *size* pixels in which the zero-filled input errs most and, below, the fully sampled image
+    with that window beside every image's absolute error on one scale, with the slice's SSIM.
     """
     plt = svf.paper_style()
     cell = [(c, text) for c, text, _, _ in nets if 0 in test_ssim(runs, model, c, acceleration, n)]
     if not cell:
         return
-    order = np.argsort(np.mean([runs[model, c, acceleration, n][0]['ssim'] for c, _ in cell], 0))
+    order = np.argsort(np.mean([runs[model, c, acceleration, m][0]['ssim'] for c, _ in cell
+                                for m in sizes or (n,)], 0))
     subject = sorted(scans('test', data_dir))[order[len(order) // 2]]
     networks = []
     for condition, _ in cell:
@@ -2035,12 +2095,13 @@ def figures(args):
     fig_against_subjects(rule, at('ablation'), 'contrasts',
                          [(text, 'ssim', text) for _, text in CONTRASTS])
     fig_families(rule, at('ablation'))
+    fig_ablation(rule, at('ablation'))
     grid_table(rule, at('ablation'),
                [('none',)] + [(c,) for _, members in FAMILIES for c, _ in members])
     fig_long(more['long'], at('diagnostics'))
     fig_repeats(runs, args.out, data, at('diagnostics'))
     for n in (1, 16, 128):
-        fig_reconstructions(rule, args.rule, data, at('examples'), MAIN, n=n)
+        fig_reconstructions(rule, args.rule, data, at('examples'), MAIN, n=n, sizes=(1, 16, 128))
 
     for nets, folder in ((MAIN, at('networks')), (NETS, at('comparison'))):
         for fig in (fig_subjects, fig_gain, fig_scores, grid_table):
