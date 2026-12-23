@@ -619,8 +619,9 @@ NETS = (('none', 'No augmentation', svf.NONE_COLOR, 'o'),
         ('mraugment', 'MRAugment', '#EE7733', 's'),
         ('mraugment-sinc', 'MRAugment, sinc', svf.BEST_SINGLE_COLOR, 'D'),
         ('augmentrum', 'Augmentrum', svf.AUGMENTRUM, '^'))
-#: the main figures' conditions; the comparison's (the folder comparison) are all of "NETS"
-MAIN = (NETS[0], NETS[3])
+#: the main figures' conditions, the recipe under the name every study's figures give the full
+#: one; the comparison's (the folder comparison) are all of "NETS"
+MAIN = (NETS[0], ('augmentrum', 'All augmentations', svf.AUGMENTRUM, '^'))
 NAMES = {'varnet': 'Unrolled network', 'unet': 'U-Net'}
 CONTRASTS = (('T101', 'T1w'), ('T201', 'T2w'), ('FLAIR01', 'FLAIR'))
 SCORES = ('ssim', 'psnr', 'nmse')
@@ -639,7 +640,7 @@ SINGLE = (NETS[1][:3], NETS[2][:3]) + tuple(
 #: its conditions and labels)
 MODEL = 'varnet'
 LABELS = {'ssim': 'Test SSIM', 'psnr': 'Test PSNR [dB]'}
-FAMILIES = (('Ranges', (('augmentrum', 'Augmentrum'), ('augmentrum-x2', 'Ranges ×2'),
+FAMILIES = (('Ranges', (('augmentrum', 'All augmentations'), ('augmentrum-x2', 'Ranges ×2'),
                         ('augmentrum-x4', 'Ranges ×4'), ('augmentrum-wide', 'Wide ranges'))),
             ('Rigid moves', (('single-shift', 'Shift'), ('single-rotation', 'Rotation'),
                              ('single-flips', 'Flips'), ('single-quarters', 'Quarter turns'))),
