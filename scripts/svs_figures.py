@@ -1367,7 +1367,8 @@ def scan_inputs(R, cond, seed, rows=None):
     """
     The network's input (real and imaginary part over its window, each spectrum over its own
     maximum magnitude) of the in-vivo scans (all, or those at *rows*) drawn through the training
-    pipeline of *cond* with *seed*, (N, 2F); held in R for the figures that share draws.
+    pipeline of *cond* with *seed*, each scan with its own parameters (one pass over several
+    scans would give them all the same), (N, 2F); held in R for the figures that share draws.
     """
     import torch
     if not hasattr(R, 'scans'):
@@ -1375,12 +1376,12 @@ def scan_inputs(R, cond, seed, rows=None):
     key = (cond, seed, rows)
     if key not in R.inputs:
         data, water = R.scans[:2]
-        if rows is not None:
-            data, water = [data[i] for i in rows], [water[i] for i in rows]
         first, last = S.load_basis(S.BASIS_DIR).window()
         torch.set_num_threads(8)
-        spec = np.fft.fft(S.process_scans(data, water, S.pipeline_spec(cond), 'cpu',
-                                          seed=seed).numpy())[:, first:last]
+        fids = [S.process_scans(data[i:i + 1], water[i:i + 1], S.pipeline_spec(cond), 'cpu',
+                                seed=1000 * seed + i).numpy()
+                for i in (range(len(data)) if rows is None else rows)]
+        spec = np.fft.fft(np.concatenate(fids))[:, first:last]
         spec = spec / np.abs(spec).max(1, keepdims=True)
         R.inputs[key] = np.concatenate([spec.real, spec.imag], 1)
     return R.inputs[key]
@@ -1704,7 +1705,7 @@ def paper_pipeline(R, name, stem='sub-01_acq-01_vapor7_metab_PFL', coils=12, tra
 def naa_peak(fids, basis, points=2 ** 15):
     """Each processed scan's NAA singlet, the FID zero-filled to *points*: its position (ppm) and
     its linewidth (Hz): twice the half width at half height on the upfield side, where no other
-    peak leans on it, the real part phased at the peak."""
+    peak leans on it, the real part phased at the peak; nan where it never falls to half height."""
     dt = float(basis.t[1] - basis.t[0])
     hz = np.fft.fftfreq(points, d=dt)
     ppm = basis.ppm[0] + hz * (basis.ppm[1] - basis.ppm[0]) * len(basis.t) * dt
@@ -1716,7 +1717,8 @@ def naa_peak(fids, basis, points=2 ** 15):
     for s in spec:
         k = first + np.abs(s[first:]).argmax()
         high = (s * np.exp(-1j * np.angle(s[k]))).real >= np.abs(s[k]) / 2
-        out.append((ppm[k], (2 * np.argmin(high[k::-1]) - 1) / (points * dt)))
+        half = np.argmin(high[k::-1])
+        out.append((ppm[k], (2 * half - 1) / (points * dt) if half else np.nan))
     return np.array(out).T
 
 
@@ -1725,25 +1727,36 @@ def paper_coverage(R, name, draws=8, least=20.0):
     What the augmented spectra cover: the NAA SNR, linewidth ("naa_peak") and peak position of
     every in-vivo scan as processed without augmentation and of *draws* augmented
     versions of it under the grid's combinations, each drawn through the training pipeline
-    itself. Box: quartiles, line: median, whiskers: 5th to 95th percentile; shaded: the range of
-    the in-vivo scans. Linewidth and position only where the SNR is at least *least* (below it
-    the peak is lost in the noise).
+    itself with its own parameters. Box: quartiles, line: median, whiskers: 5th to 95th
+    percentile; shaded: the range of the in-vivo scans. Each draw is measured with the
+    amplitudes of its added baseline and spurious echo at zero (ranged zeros keep every other
+    draw): the noise estimate would count the baseline as noise and an echo beside the peak
+    would be measured in its place. Linewidth and position only where the SNR is at least
+    *least* (below it the peak is lost in the noise).
     """
     plt = paper_style()
     data, water, _, _ = S.load_scans()
     basis = S.load_basis(S.BASIS_DIR)
+    zero = {'baseline': lambda v: dict(v, baseline_frac=[0.0, 0.0]),
+            'spurious_echoes': lambda v: dict(v, echoes=[dict(e, amp=[0.0, 0.0])
+                                                         for e in v['echoes']])}
 
     def measure(cond, seed):
-        fids = S.process_scans(data, water, S.pipeline_spec(cond), 'cpu', seed=seed).numpy()
+        fids = np.concatenate([S.process_scans(data[i:i + 1], water[i:i + 1],
+                                               S.pipeline_spec(cond), 'cpu', seed=seed + i).numpy()
+                               for i in range(len(data))])
         snr = S.scan_snr(fids, basis.ppm)
         where, width = naa_peak(fids, basis)
         seen = np.where(snr >= least, 1.0, np.nan)
         return np.array([snr, width * seen, where * seen])
     rows = [('Unaugmented', NONE_COLOR, measure('none', 0))]
     for cond, text, color, _ in (GRID_NETS[1], GRID_NETS[2], GRID_NETS[4]):
-        S.register_augment(os.path.join(R.args.exp, 'specs', f'{cond}.json'))
-        rows.append((text, color, np.concatenate([measure(cond, 100 + k) for k in range(draws)],
-                                                 1)))
+        with open(os.path.join(R.args.exp, 'specs', f'{cond}.json')) as f:
+            spec = json.load(f)
+        plain = S.register_augment(dict(spec, name=cond + '-plain', modules=[
+            {k: zero.get(k, dict)(v) for k, v in m.items()} for m in spec['modules']]))
+        rows.append((text, color, np.concatenate(
+            [measure(plain, 1000 * (k + 1)) for k in range(draws)], 1)))
     fig, axes = plt.subplots(1, 3, figsize=(COL2, 0.42 * len(rows) + 0.75), sharey=True)
     jitter = np.random.default_rng(0)
     for k, (ax, xlabel) in enumerate(zip(axes, (
@@ -2368,6 +2381,7 @@ def fig_grid(R):
     paper_binned(R, naa_linewidth(R.ts), 'NAA linewidth [Hz]', 'linewidth')
     grid_metabolites(R, 'metabolites')
     grid_scatter(R, 1, 'scatter_n1')
+    grid_scatter(R, 8, 'scatter_n8')
     grid_concordance(R, 'concordance')
     R.args.out = os.path.join(out, 'training')
     for n in (1, 8):
