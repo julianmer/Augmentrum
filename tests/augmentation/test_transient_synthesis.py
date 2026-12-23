@@ -159,3 +159,32 @@ def test_events_are_recorded_where_the_tracks_kick():
     for event in events:
         touched[event['start']:48 if event['persistent'] else event['stop']] = True
     assert np.all(freq[~touched] == 0.0), "a kick outside every recorded event"
+
+
+def test_the_course_at_the_first_times_does_not_depend_on_the_later_ones():
+    """At given times a scan acquired in blocks draws the same course as one acquired whole."""
+    module = TransientSynthesizer(n_transients=60, tr_s=2.0, seed=4, events_per_min=5.0)
+    # the repetition time changes as the scan runs
+    times = np.concatenate([np.arange(20) * 2.0, 40.0 + np.arange(1, 31) * 1.5])
+    whole = module.tracks(np.random.default_rng(1), times)
+    first = module.tracks(np.random.default_rng(1), times[:25])
+    for track, part in zip(whole, first):
+        assert np.array_equal(track[:25], part)
+
+
+def test_drift_and_events_keep_their_time_at_given_times():
+    """The drift reads each time, and an event kicks the transients inside its seconds."""
+    module = _quiet(n_transients=20, tr_s=2.0, drift_hz_per_min=6.0)
+    times = np.sort(np.random.default_rng(0).uniform(0.0, 38.0, 25))
+    freq, _, _, _ = module.tracks(np.random.default_rng(2), times)
+    assert np.allclose(freq, 0.1 * times)
+
+    module = _quiet(n_transients=48, tr_s=2.0, events_per_min=20.0)
+    times = np.arange(150) * 0.6
+    freq, _, _, _ = module.tracks(np.random.default_rng(5), times)
+    assert module.last_events_
+    touched = np.zeros(times.size, dtype=bool)
+    for event in module.last_events_:
+        touched |= (times >= event['start'] * 2.0) & (
+            times < (np.inf if event['persistent'] else event['stop'] * 2.0))
+    assert np.all(freq[~touched] == 0.0), "a kick outside every event's seconds"

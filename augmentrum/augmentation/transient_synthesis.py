@@ -169,65 +169,118 @@ class TransientSynthesizer(BaseModule):
             'events_per_min': self._level(self.events_per_min, rng, None),
         }
 
-    def tracks(self, rng):
+    def tracks(self, rng, times_s=None):
         """
         One scan's four per-transient tracks: frequency (Hz), phase (rad),
-        amplitude (fraction), extra broadening (Hz FWHM), each of length
-        n_transients. Public so a simulator can record the realized tracks
+        amplitude (fraction), extra broadening (Hz FWHM), one value per
+        transient. Public so a simulator can record the realized tracks
         as ground truth; process_tensor keeps its own draws in "last_tracks_".
         The motion events behind the tracks stay in "last_events_", one dict
         per event (start and stop transient, disruptive, persistent), so a
         simulator can move its subject when the tracks say the subject moved.
 
+        With `times_s` the transients fall at those times instead, as in a
+        scan whose repetition time changes as it runs. The scan keeps the
+        length and the clock its n_transients and tr_s give: the broadening's
+        ramp, the number of events and their stretches, an event spanning
+        [start, stop) * tr_s seconds. The wander is the continuous process
+        read across each gap, drift and breathing are read at each time, and
+        every transient takes its own row of draws, so the tracks at the first
+        times never depend on the later ones: a scan acquired in blocks, whose
+        next times are known only as it goes, draws its course block by block
+        with the times so far. The phase then follows the frequency's offset
+        from the scan's start, the mean over the scan not being known while
+        it runs.
+
         Args:
             rng: A numpy Generator, e.g. "self.rng.numpy_rng()".
+            times_s: When the transients fall, in seconds from the scan's start
+                (increasing), or None for one every tr_s, n_transients of them.
         """
         n = self.n_transients
         p = self._scan_parameters(rng)
-        t = np.arange(n, dtype=np.float64) * self.tr_s
-        scan_s = max(t[-1], self.tr_s)
+        grid = np.arange(n, dtype=np.float64) * self.tr_s
+        scan_s = max(grid[-1], self.tr_s)
+        timed = times_s is not None
+        t = np.asarray(times_s, dtype=np.float64) if timed else grid
+        tau = max(p['ar_tau_s'], 1e-6)
+
+        # The random draws: per transient its wander step, phase jitter and
+        # amplitude jitter, and the motion events (at given times the events
+        # first, then a row per transient).
+        if timed:
+            events = self._events(rng, p, scan_s)
+            draws = np.random.default_rng(rng.integers(2 ** 63)).standard_normal((t.size, 3))
+            rho = np.exp(-np.diff(t, prepend=0.0) / tau)
+            step_sd = p['ar_sigma_hz'] * np.sqrt(1.0 - rho ** 2)
+        else:
+            draws = np.zeros((n, 3))
+            draws[1:, 0] = rng.standard_normal(n - 1)
+            draws[:, 1] = rng.standard_normal(n)
+            draws[:, 2] = rng.standard_normal(n)
+            events = self._events(rng, p, scan_s)
+            rho = np.full(n, np.exp(-self.tr_s / tau))
+            step_sd = np.full(n, p['ar_sigma_hz'] * np.sqrt(max(1.0 - rho[0] ** 2, 1e-12)))
 
         # Frequency: linear drift + AR(1) wander + breathing.
-        rho = np.exp(-self.tr_s / max(p['ar_tau_s'], 1e-6))
-        wander = np.zeros(n)
-        step_sd = p['ar_sigma_hz'] * np.sqrt(max(1.0 - rho ** 2, 1e-12))
-        for i in range(1, n):
-            wander[i] = rho * wander[i - 1] + step_sd * rng.standard_normal()
+        wander = np.zeros(t.size)
+        wander[0] = step_sd[0] * draws[0, 0]
+        for i in range(1, t.size):
+            wander[i] = rho[i] * wander[i - 1] + step_sd[i] * draws[i, 0]
         freq = (p['drift_hz_per_s'] * t + wander
                 + p['resp_amp_hz'] * np.sin(2.0 * np.pi * p['resp_freq_hz'] * t
                                             + p['resp_phase']))
 
         # Phase: coupled to the frequency excursion, plus receiver jitter.
-        phase = (np.deg2rad(p['coupling_deg_per_hz']) * (freq - freq.mean())
-                 + np.deg2rad(p['phase_jitter_deg']) * rng.standard_normal(n))
+        reference = (p['resp_amp_hz'] * np.sin(p['resp_phase']) if timed else freq.mean())
+        phase = (np.deg2rad(p['coupling_deg_per_hz']) * (freq - reference)
+                 + np.deg2rad(p['phase_jitter_deg']) * draws[:, 1])
 
         # Amplitude and lineshape: small wander, growing shim degradation.
-        amp = 1.0 + p['amp_jitter_frac'] * rng.standard_normal(n)
+        amp = 1.0 + p['amp_jitter_frac'] * draws[:, 2]
         broaden = np.clip(p['broaden_hz'] * t / scan_s, 0.0, None)
 
         # Motion events: sparse, clustered, occasionally persistent.
-        n_events = rng.poisson(p['events_per_min'] * scan_s / 60.0)
+        for event in events:
+            hit = (t >= event['start'] * self.tr_s) & (t < event['stop'] * self.tr_s)
+            freq[hit] += event['freq_hz']
+            phase[hit] += event['phase_rad']
+            if event['disruptive']:
+                amp[hit] *= 1.0 - event['loss']
+                broaden[hit] += event['broaden_hz']
+            if event['persistent']:
+                after = t >= event['stop'] * self.tr_s
+                freq[after] += event['step_hz']
+                broaden[after] += event['step_broaden_hz']
+
+        self.last_events_ = tuple({key: event[key] for key in
+                                   ('start', 'stop', 'disruptive', 'persistent')}
+                                  for event in events)
+        return freq, phase, amp, broaden
+
+    def _events(self, rng, p, scan_s):
+        """The scan's motion events, each with its stretch of transients on
+        the tr_s clock and its kicks: 1-6 transients long, 30% disruptive
+        (an amplitude loss and 5-20 Hz of broadening), half of them leaving a
+        persistent frequency step and broadening behind."""
+        n = self.n_transients
         events = []
-        for _ in range(int(n_events)):
+        for _ in range(int(rng.poisson(p['events_per_min'] * scan_s / 60.0))):
             start = int(rng.integers(0, n))
             stop = min(n, start + 1 + int(rng.geometric(0.5)))
-            hit = slice(start, min(stop, start + 6))
-            disruptive = rng.random() < 0.3
-
-            freq[hit] += 5.0 * rng.standard_normal()
-            phase[hit] += np.deg2rad(15.0) * rng.standard_normal()
-            if disruptive:
-                amp[hit] *= 1.0 - rng.uniform(0.05, 0.5)
-                broaden[hit] += rng.uniform(5.0, 20.0)
-            persistent = rng.random() < 0.5
-            if persistent:
-                freq[hit.stop:] += 3.0 * rng.standard_normal()
-                broaden[hit.stop:] += rng.uniform(0.5, 3.0)
-            events.append({'start': hit.start, 'stop': hit.stop,
-                           'disruptive': bool(disruptive), 'persistent': bool(persistent)})
-
-        self.last_events_ = tuple(events)
-        return freq, phase, amp, broaden
+            event = {'start': start, 'stop': min(stop, start + 6),
+                     'disruptive': bool(rng.random() < 0.3),
+                     'freq_hz': 5.0 * rng.standard_normal(),
+                     'phase_rad': np.deg2rad(15.0) * rng.standard_normal()}
+            if event['disruptive']:
+                event['loss'] = rng.uniform(0.05, 0.5)
+                event['broaden_hz'] = rng.uniform(5.0, 20.0)
+            event['persistent'] = bool(rng.random() < 0.5)
+            if event['persistent']:
+                event['step_hz'] = 3.0 * rng.standard_normal()
+                event['step_broaden_hz'] = rng.uniform(0.5, 3.0)
+            events.append(event)
+        return events
 
     #*****************#
     #   synthesis     #
