@@ -2634,8 +2634,9 @@ class ShotUndersampler:
         n_outer_keep = max(0, n_keep - acs_n)
         outer_prob = prob[outer_idx]
         outer_prob /= outer_prob.sum()
-        chosen = np.random.choice(outer_idx, size=min(n_outer_keep, len(outer_idx)),
-                                  replace=False, p=outer_prob)
+        rng = np.random.default_rng(params.get("seed"))
+        chosen = rng.choice(outer_idx, size=min(n_outer_keep, len(outer_idx)),
+                            replace=False, p=outer_prob)
 
         mask = np.zeros(n_shots, dtype=bool)
         mask[acs_idx] = True
@@ -2814,7 +2815,7 @@ class ShotUndersampler:
         outer_method : str  'prefix' | 'random_vd' | 'drop_every' (default 'prefix')
         outer_af : float  (default = af, applied to outer shots only)
         """
-        acs_mask = ShotUndersampler._us_keep_acs(n_shots, af, params, coords_per_shot, like, traj_name)
+        acs_mask = ShotUndersampler._us_keep_acs(n_shots, af, params, coords_per_shot, traj_name, like)
         outer_idx = np.where(~acs_mask)[0]
         outer_method = str(params.get("outer_method", "prefix"))
         outer_af = float(params.get("outer_af", af))
@@ -2985,13 +2986,13 @@ class ShotUndersampler:
         elif method == "center_crossing":
             mask_np = ShotUndersampler._us_center_crossing(n_shots, acceleration_factor, params, coords_per_shot, like)
         elif method == "keep_acs":
-            mask_np = ShotUndersampler._us_keep_acs(n_shots, acceleration_factor, params, coords_per_shot, like, traj_name)
+            mask_np = ShotUndersampler._us_keep_acs(n_shots, acceleration_factor, params, coords_per_shot, traj_name, like)
         elif method == "variable_density_spiral":
             mask_np = ShotUndersampler._us_variable_density_spiral(n_shots, acceleration_factor, params)
         elif method == "shell_based":
             mask_np = ShotUndersampler._us_shell_based(n_shots, acceleration_factor, params, coords_per_shot, like)
         elif method == "combined":
-            mask_np = ShotUndersampler._us_combined(n_shots, acceleration_factor, params, coords_per_shot, like, traj_name)
+            mask_np = ShotUndersampler._us_combined(n_shots, acceleration_factor, params, coords_per_shot, traj_name, like)
 
         achieved_af = n_shots / max(mask_np.sum(), 1)
         if abs(achieved_af - acceleration_factor) > 0.5 * acceleration_factor:
