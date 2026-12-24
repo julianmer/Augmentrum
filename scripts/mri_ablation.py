@@ -657,7 +657,7 @@ STILL = dict(fliph=False, flipv=False, quarters=0, shift=[0.0, 0.0], angle=0.0, 
 #: where the three contrasts differ most
 SLICE = 6
 #: the slice of the reconstruction examples: the lateral ventricles of their test subject
-EXAMPLE_SLICE = 2
+EXAMPLE_SLICE = 3
 #: the gallery's transforms at the sizes of Augmentrum's recipe, of twice and of four times them
 #: (weak, medium, strong): (name, the module's spec and its label at each size)
 LADDER = [RECIPES[c] for c in ('augmentrum', 'augmentrum-x2', 'augmentrum-x4')]
