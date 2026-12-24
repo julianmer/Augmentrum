@@ -1264,8 +1264,8 @@ def _label_families(fig, gs, pad_pt=22.0):
     y_pad = pad_pt / (fig.get_figheight() * 72.0)
     # The 3-D block is three variants of ONE in-plane pattern, so the family
     # header names it and the column labels carry only what distinguishes them.
-    for label, lo, hi in (('2-D trajectories', 0, n_2d),
-                          ('3-D trajectories', n_2d + 1, len(PANEL_TRAJECTORIES) + 1)):
+    for label, lo, hi in (('2D trajectories', 0, n_2d),
+                          ('3D trajectories', n_2d + 1, len(PANEL_TRAJECTORIES) + 1)):
         box = gs[0, lo:hi].get_position(fig)
         fig.text(0.5 * (box.x0 + box.x1), box.y1 + y_pad, label,
                  ha='center', va='bottom', fontsize=8)
@@ -1392,7 +1392,7 @@ def plot_panel_curves(columns, cells, config, save_path, name):
             accels, [cells[(a, traj)][2]['nrmse'] for a in accels], 'o-', color=PANEL_COLORS[c],
             linewidth=1.4, markersize=3.8, markeredgecolor='white', markeredgewidth=0.4,
             label=label)
-    for ax, family in zip(axes, ('2-D trajectories', '3-D trajectories')):
+    for ax, family in zip(axes, ('2D trajectories', '3D trajectories')):
         ax.set_xscale('log', base=2)
         ax.set_xticks(accels)
         ax.set_xticklabels([f'{a:g}' for a in accels])
@@ -1714,7 +1714,7 @@ def plot_trajectory_shots(config, save_path, name):
         ax.set_axis_off()
         ax.set_title(_title(traj), fontsize=7.5, pad=-2)
     fig.subplots_adjust(left=0.04, right=1, bottom=0, top=0.96, wspace=0.0, hspace=0.1)
-    for row, family in enumerate(('2-D', '3-D, stacked', '3-D')):
+    for row, family in enumerate(('2D', '3D, stacked', '3D')):
         fig.text(0.012, 0.96 - (row + 0.5) * 0.96 / 3, family, rotation=90, ha='center',
                  va='center', fontsize=8)
     return _save(fig, save_path, name, **_PANEL_DPI)

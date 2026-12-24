@@ -42,7 +42,7 @@ MID = '#7a7a7a'
 REF = '#a6a6a6'                  # every reference level
 REF_TEXT = '#666666'
 TOTALS = ('tNAA', 'tCr', 'tCho', 'Glx', 'mI')
-LABELS = {'mI': 'Ins', 'sI': 'sIns'}
+LABELS = {'mI': 'mIns', 'sI': 'sIns'}
 TOOLS = {'fsl_default': 'FSL-MRS', 'fsl_pb': 'FSL-MRS PB', 'lcmodel': 'LCModel',
          'osprey': 'Osprey'}
 NAMES = {'none': 'No augmentation', 'coil_sampling': 'Coil sampling',
@@ -244,7 +244,7 @@ def against_subjects(R, conditions, metric, ylabel, name, tools=True):
     end_labels(ax, ends, 8.3, 0.045 * (hi - lo))
     ax.set_xlim(0.6, 8.2)
     ax.set_xticks(ns)
-    ax.set_xlabel('In-vivo training subjects')
+    ax.set_xlabel('In vivo training subjects')
     ax.set_ylabel(ylabel)
     top = ax.secondary_xaxis('top', functions=(lambda n: 12.5 * n, lambda p: p / 12.5))
     top.set_xticks([25, 50, 75, 100])
@@ -558,7 +558,7 @@ SHORT = {
     'macromolecules-parametrized-x1': 'Parametric (1×)'}
 #: the stage B conditions in a few words, for labels inside a family's panel
 TERSE = {
-    'none': 'None', 'all-best': 'All', 'sampling-best': 'Coils + transients',
+    'none': 'No augmentation', 'all-best': 'All', 'sampling-best': 'Coils + transients',
     'average_sampling-min1': 'Transients 1–32', 'average_sampling-consecutive-min4':
     'Consecutive 4–32', 'coil_sampling-min1': 'Coils 1–32', 'noise-snr15': 'SNR 15–330',
     'spurious_echoes-echo-amp0p1': 'Echo', 'spurious_echoes-replica-amp0p2': 'Replica',
@@ -1879,7 +1879,8 @@ def paper_selection_check(R, name):
 #**********#
 #: the grid's conditions in a few words, where TERSE says too little or nothing
 GRID_TERSE = dict(TERSE, **{
-    'all-full': 'All', 'all-two-thirds': 'All, two thirds', 'all-one-third': 'All, one third',
+    'all-full': 'All augmentations', 'all-two-thirds': 'All, two thirds',
+    'all-one-third': 'All, one third',
     'noise-snr60': 'SNR 60–330', 'noise-snr30': 'SNR 30–330', 'noise-coils': 'Raw coils',
     'frequency_shift-x4': 'Frequency shift', 'phase-zero-x4': 'Zero-order phase',
     'phase-first-x4': 'First-order phase', 'phase-both-x4': 'Zero + first order',
@@ -1937,7 +1938,7 @@ def grid_accuracy(R, metric, ylabel, name):
     side_labels(ax, [i for i in items if np.isfinite(i[0])], 8.75, 0.05 * (hi - lo), x_from=8.15)
     ax.set_xlim(0.7, 8.3)
     ax.set_xticks(NS)
-    ax.set_xlabel('In-vivo training subjects')
+    ax.set_xlabel('In vivo training subjects')
     ax.set_ylabel(ylabel)
     grid(ax, 'y')
     save(fig, R.args.out, name)
@@ -1958,7 +1959,7 @@ def grid_families(R, metric, ylabel, name):
         return fold_band(ax, NS, [fold_scores(R, c, n, metric) for n in NS], color, marker,
                          ms=3, lw=1.1)
     tools = [tool_score(R, m, metric) for m, *_ in PAPER_TOOLS]
-    family_panels(R, draw, 'In-vivo training subjects', ylabel, name, 9.2,
+    family_panels(R, draw, 'In vivo training subjects', ylabel, name, 9.2,
                   band=(min(tools), max(tools)), xlim=(NS[0] - 0.4, NS[-1] + 0.4), xticks=NS,
                   groups=grid_groups(), label_from=NS[-1] + 0.15)
 
@@ -2112,7 +2113,7 @@ def grid_headline(R, name):
         for cond, _, color, marker in HEADLINE:
             fold_band(ax, NS, [fold_scores(R, cond, n, metric) for n in NS], color, marker)
         ax.set_xticks(NS)
-        ax.set_xlabel('In-vivo training subjects')
+        ax.set_xlabel('In vivo training subjects')
         ax.set_ylabel(ylabel)
         grid(ax, 'y')
     handles = [plt.Line2D([], [], color=color, marker=marker, lw=1.2, ms=3.4, mec='white',
@@ -2193,7 +2194,7 @@ def grid_matrix(R, name):
             ax.axhline(end - 0.5, color='white', lw=2.5)
         ax.set_xticks(range(len(NS)))
         ax.set_xticklabels(NS)
-        ax.set_xlabel('In-vivo training subjects')
+        ax.set_xlabel('In vivo training subjects')
         ax.set_title(title, fontsize=7.5, pad=4)
         ax.tick_params(length=0)
         for side in ax.spines.values():
