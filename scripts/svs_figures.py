@@ -197,7 +197,8 @@ class Results:
 
     def spectrum_mosae(self, pred):
         y, y_hat = self.on_scale(pred)
-        return np.abs(y - y_hat).mean(1)
+        metab = [i for i, nm in enumerate(self.ts.names) if nm not in S.MM_NAMES]
+        return np.abs(y - y_hat)[:, metab].mean(1)
 
     def metric(self, pred, metric):
         m = S.concentration_metrics(pred, self.ts.concentrations, self.ts.names)

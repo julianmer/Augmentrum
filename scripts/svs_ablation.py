@@ -744,10 +744,10 @@ def totals(con, names, table=TOTALS):
 
 def concentration_metrics(pred, true, names, mm_names=MM_NAMES):
     """
-    Scores of predicted concentrations: mosae (macromolecules zeroed in both, each spectrum on its
-    optimal scale), mosae_<metabolite>, ccc_<metabolite> and ccc_<total> on that scale, ccc_mean
-    over the metabolites; and without scaling mae_<x> and nmae_<x> (MAE / mean truth) per
-    metabolite and total.
+    Scores of predicted concentrations: mosae (the mean over the metabolites; macromolecules
+    zeroed in both, each spectrum on its optimal scale), mosae_<metabolite>, ccc_<metabolite> and
+    ccc_<total> on that scale, ccc_mean over the metabolites; and without scaling mae_<x> and
+    nmae_<x> (MAE / mean truth) per metabolite and total.
     """
     pred, true = np.asarray(pred, float), np.asarray(true, float)
     out = {}
@@ -767,7 +767,7 @@ def concentration_metrics(pred, true, names, mm_names=MM_NAMES):
     y_hat[:, mm] = 0
     est = optimal_scale(y, y_hat) * y_hat
     scaled = np.abs(y - est)
-    out['mosae'] = float(scaled.mean())
+    out['mosae'] = float(scaled[:, metab].mean())
     for i in metab:
         out[f'mosae_{names[i]}'] = float(scaled[:, i].mean())
         out[f'ccc_{names[i]}'] = lin_ccc(est[:, i], y[:, i])
