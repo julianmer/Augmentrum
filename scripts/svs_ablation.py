@@ -84,6 +84,10 @@ CACHE_DIR = os.environ.get('COWS_CACHE_DIR', 'data/cows_cache')
 #: (written by "testset_inputs" from the pipeline's results)
 TESTSET_ROWS = 'data/cows/osprey_rows.json'
 TESTSET_SNR = 'data/cows/scan_snr.json'
+#: the independent test set: MRS-Sim's simulation of COWS (all regions), and its names of basis
+#: spectra where they are not this basis' own in lower case
+MRS_SIM = 'data/mrs_sim_cows/spectra_ALL/dataset_spectra_0.mat'
+MRS_SIM_NAMES = {'Cho': 'fcho'}
 
 BW, POINTS = 4000.0, 2048                   # COWS after oversampling removal; the basis to match
 PPM_WINDOW = (0.5, 4.2)                     # the network's input and loss, every tool's fit window
@@ -1121,6 +1125,52 @@ def testset_inputs(rows_path, processed, basis_dir=BASIS_DIR, out_rows=TESTSET_R
     return out_rows, out_snr
 
 
+def mrs_sim_testset(path, out_dir, n=1000, tcr_ref=8.0, basis_dir=BASIS_DIR):
+    """
+    The first *n* spectra of an MRS-Sim set (LaMaster: Osprey's fits of COWS drawn through a
+    Gaussian copula; its dataset_spectra_0.mat) as a test set: the noisy signals with baseline and
+    residual water (spectra[:, 1]) and, as ground truth, the amplitudes of the basis spectra both
+    bases have. MRS-Sim's basis is this study's times one constant; its CrCH2, Glc and ten
+    macromolecule peaks have no counterpart here, and the macromolecules are 0 in the truth, as
+    "concentration_metrics" leaves them out. Each signal is brought to the units of its amplitudes
+    through the first point of its noise-free signal (spectral_fit[:, 1]), which is the sum of
+    amplitude x basis first point (quantities.area), and everything to a median tCr of *tcr_ref*.
+
+    Returns:
+        The .npz path (spectra (N, 2, T) float32, con, snr, names, config, hash).
+    """
+    from scipy.io import loadmat
+
+    basis = load_basis(basis_dir)
+    names = basis.names
+    z = loadmat(path, simplify_cells=True,
+                variable_names=('spectra', 'spectral_fit', 'params', 'quantities'))
+    amp = {k: np.asarray(v[:n], float) for k, v in z['params'].items() if np.ndim(v) == 1}
+    area = np.asarray(z['quantities']['area'][:n], float)       # columns in the order of amp
+    fid, clean = (z[k][:n, 1, 0] + 1j * z[k][:n, 1, 1] for k in ('spectra', 'spectral_fit'))
+    con = np.stack([np.zeros(n) if nm in MM_NAMES else amp[MRS_SIM_NAMES.get(nm, nm.lower())]
+                    for nm in names], axis=1)
+    unit = (basis.fids[0, names.index('NAA')].real
+            * np.median(amp['naa'] / area[:, list(amp).index('naa')]))
+    scale = tcr_ref / float(np.median(con[:, [names.index(m) for m in TOTALS['tCr']]].sum(1)))
+    fid = fid * (scale * unit * area.sum(1) / clean[:, 0].real)[:, None]
+    con = con * scale
+    spec = np.fft.fft(fid, axis=-1)
+    spectra = np.stack((spec.real, spec.imag), axis=1).astype(np.float32)
+    snr = scan_snr(fid, basis.ppm)
+
+    first, last = basis.window()
+    config = dict(source=path, n=n, tcr_ref=tcr_ref, unit_scale=scale, window=[first, last],
+                  names=names, snr=dict(median=float(np.median(snr))))
+    text = json.dumps(config, sort_keys=True, default=float)
+    digest = hashlib.sha256(spectra.tobytes() + con.tobytes() + text.encode()).hexdigest()[:16]
+    os.makedirs(out_dir, exist_ok=True)
+    out = os.path.join(out_dir, f'{os.path.basename(os.path.dirname(path)).lower()}_n{n}.npz')
+    np.savez(out, spectra=spectra, con=con, snr=snr, names=np.array(names), config=text,
+             hash=digest)
+    return out
+
+
 #**************************************************************************************************#
 #                                           Class TestSet                                          #
 #**************************************************************************************************#
@@ -1140,7 +1190,7 @@ class TestSet:
         self.config = json.loads(str(z['config']))
         self.hash = str(z['hash'])
         if 'con' in z.files:        # the rows of "simulate_rows"
-            self.params = {k: z[k] for k in ROW_KEYS}
+            self.params = {k: z[k] for k in ROW_KEYS if k in z.files}
         else:                       # the first test sets: model PB's theta
             layout = json.loads(str(z['layout']))
             self.params = {k: z['theta'][:, slice(*v)] for k, v in layout.items()}
@@ -3240,6 +3290,12 @@ def main(argv=None):
     p.add_argument('--n', type=int, default=1000)
     add_paths(p)
 
+    p = sub.add_parser('mrs-sim-testset', help='an MRS-Sim set as a test set')
+    p.add_argument('--set', default=MRS_SIM, help="MRS-Sim's dataset_spectra_0.mat")
+    p.add_argument('--out', default='results/cows/testsets_mrs_sim')
+    p.add_argument('--n', type=int, default=1000)
+    add_paths(p)
+
     T = TRAIN
     p = sub.add_parser('train', help='one run')
     p.add_argument('--condition', choices=list(CONDITIONS),
@@ -3275,8 +3331,8 @@ def main(argv=None):
     p.add_argument('--wandb-entity', default='augmentrum')
     add_paths(p)
 
-    p = sub.add_parser('score', help="a run's checkpoints on a test set")
-    p.add_argument('run_dir')
+    p = sub.add_parser('score', help="runs' checkpoints on a test set")
+    p.add_argument('run_dirs', nargs='+')
     p.add_argument('--testset', required=True)
     p.add_argument('--weights', nargs='+', default=['selected', 'final'])
     p.add_argument('--device', default=device)
@@ -3363,6 +3419,9 @@ def main(argv=None):
         ts = TestSet(path)
         print(f"{path}  hash {ts.hash}  rows {ts.config['rows_per_tool']}  SNR median "
               f"{np.median(ts.snr):.0f}")
+    elif args.cmd == 'mrs-sim-testset':
+        ts = TestSet(mrs_sim_testset(args.set, args.out, args.n, basis_dir=args.basis_dir))
+        print(f"{ts.path}  hash {ts.hash}  SNR median {np.median(ts.snr):.0f}")
     elif args.cmd == 'train':
         warnings.filterwarnings('ignore', message='.*global parameter reaches more than one step.*')
         torch.set_num_threads(int(os.environ.get('OMP_NUM_THREADS', 4)))
@@ -3383,16 +3442,18 @@ def main(argv=None):
               + f" ({result['timing']['total_s']:.0f} s)", flush=True)
     elif args.cmd == 'score':
         ts = TestSet(args.testset)
-        out = {}
-        for w in args.weights:
-            _, _, net = load_run(args.run_dir, w, args.device)
-            pred = ts.predict(net, torch.device(args.device))[:, :len(ts.names)]
-            np.savez(os.path.join(args.run_dir, f'testpred_{ts.name}_{w}.npz'), con=pred,
-                     names=np.array(ts.names), testset_hash=ts.hash)
-            out[w] = concentration_metrics(pred, ts.concentrations, ts.names)
-            print(f"{w}: MOSAE {out[w]['mosae']:.4f}  mean CCC {out[w]['ccc_mean']:.3f}")
-        write_json(dict(testset=ts.path, hash=ts.hash, scores=out),
-                   os.path.join(args.run_dir, f'scores_{ts.name}.json'))
+        for run_dir in args.run_dirs:
+            out = {}
+            for w in args.weights:
+                _, _, net = load_run(run_dir, w, args.device)
+                pred = ts.predict(net, torch.device(args.device))[:, :len(ts.names)]
+                np.savez(os.path.join(run_dir, f'testpred_{ts.name}_{w}.npz'), con=pred,
+                         names=np.array(ts.names), testset_hash=ts.hash)
+                out[w] = concentration_metrics(pred, ts.concentrations, ts.names)
+                print(f"{os.path.basename(os.path.normpath(run_dir))} {w}: MOSAE "
+                      f"{out[w]['mosae']:.4f}  mean CCC {out[w]['ccc_mean']:.3f}", flush=True)
+            write_json(dict(testset=ts.path, hash=ts.hash, scores=out),
+                       os.path.join(run_dir, f'scores_{ts.name}.json'))
     elif args.cmd == 'invivo':
         invivo(args.processed, args.out, args.basis_dir, args.workers, args.methods)
     elif args.cmd == 'rows':
