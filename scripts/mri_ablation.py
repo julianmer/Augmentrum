@@ -656,6 +656,8 @@ STILL = dict(fliph=False, flipv=False, quarters=0, shift=[0.0, 0.0], angle=0.0, 
 #: the slice the image figures show, of 18 from the top of the head: the lateral ventricles,
 #: where the three contrasts differ most
 SLICE = 6
+#: the slice of the reconstruction examples: the lateral ventricles of their test subject
+EXAMPLE_SLICE = 2
 #: the gallery's transforms at the sizes of Augmentrum's recipe, of twice and of four times them
 #: (weak, medium, strong): (name, the module's spec and its label at each size)
 LADDER = [RECIPES[c] for c in ('augmentrum', 'augmentrum-x2', 'augmentrum-x4')]
@@ -2002,11 +2004,11 @@ def fig_reconstructions(runs, grid_dir, data_dir, out, nets, model='varnet', acc
                         size=64, sizes=None):
     """
     A test slice of every contrast as each condition's network reconstructs it (*model* trained
-    on *n* subjects, the first training seed): the slice "SLICE" of the test subject whose SSIM,
-    averaged over the conditions and the training sizes *sizes* (*n* alone if none are given, so
-    figures of several sizes can show one subject), is the median. Per contrast, above, the window
-    of *size* pixels in which the zero-filled input errs most and, below, the fully sampled image
-    with that window beside every image's absolute error on one scale, with the slice's SSIM.
+    on *n* subjects, the first training seed): the slice "EXAMPLE_SLICE" of the test subject whose
+    SSIM, averaged over the conditions and the training sizes *sizes* (*n* alone if none are given,
+    so figures of several sizes can show one subject), is the median. Per contrast, above, the
+    central window of *size* pixels and, below, the fully sampled image with that window beside
+    every image's absolute error on one scale, with the slice's SSIM.
     """
     plt = svf.paper_style()
     cell = [(c, text) for c, text, _, _ in nets if 0 in test_ssim(runs, model, c, acceleration, n)]
@@ -2030,12 +2032,11 @@ def fig_reconstructions(runs, grid_dir, data_dir, out, nets, model='varnet', acc
     for block, (contrast, label) in enumerate(CONTRASTS):
         name, k, lines = example(data_dir, contrast, 'test', subject)
         rng = np.random.default_rng(zlib.crc32(name.encode()))
-        k0, mask, centre, target = (x[SLICE:SLICE + 1] for x in measure(
+        k0, mask, centre, target = (x[EXAMPLE_SLICE:EXAMPLE_SLICE + 1] for x in measure(
             ifft2c(k), [lines] * len(k), acceleration, rng))
         images = [target[0], rss(ifft2c(k0))[0]] + [net(k0, mask, centre)[0] for net in networks]
         errors = [(image - target[0]).abs() for image in images]
-        worst = F.avg_pool2d(errors[1][None, None], size, stride=8)[0, 0]
-        r, c = (8 * int(i) for i in np.unravel_index(int(worst.argmax()), worst.shape))
+        r, c = ((extent - size) // 2 for extent in target.shape[-2:])
         vmax = float(target.quantile(0.999))
         e_max = max(float(e.quantile(0.999)) for e in errors[2:])
         above, below = axes[2 * block], axes[2 * block + 1]
