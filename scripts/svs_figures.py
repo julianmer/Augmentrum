@@ -1702,6 +1702,34 @@ def paper_pipeline(R, name, stem='sub-01_acq-01_vapor7_metab_PFL', coils=12, tra
     plt.close(fig)
 
 
+def paper_spectra(R, name):
+    """
+    Every in-vivo scan as processed without augmentation, with their mean: the real part over
+    the network's window, each spectrum over its own maximum magnitude, as in "paper_pipeline".
+    """
+    plt = paper_style()
+    data, water, _, _ = S.load_scans()
+    basis = S.load_basis(S.BASIS_DIR)
+    first, last = basis.window()
+    spec = np.fft.fft(np.concatenate([
+        S.process_scans(data[i:i + 1], water[i:i + 1], S.pipeline_spec('none'), 'cpu').numpy()
+        for i in range(len(data))]))[:, first:last]
+    spec = spec.real / np.abs(spec).max(1, keepdims=True)
+    fig, ax = plt.subplots(figsize=(2.6, 1.7))
+    ax.plot(basis.ppm[first:last], spec.T, color=REF, lw=0.4, alpha=0.6)
+    ax.plot(basis.ppm[first:last], spec.mean(0), color='black', lw=1.0)
+    ax.set_xlim(S.PPM_WINDOW[1], S.PPM_WINDOW[0])
+    ax.set_xlabel('Chemical shift [ppm]', fontsize=6)
+    ax.tick_params(labelsize=6)
+    ax.set_yticks([])
+    ax.spines['left'].set_visible(False)
+    ax.legend(handles=[plt.Line2D([], [], color=REF, lw=0.8, label=f'{len(spec)} scans'),
+                       plt.Line2D([], [], color='black', lw=1.0, label='Mean')], loc='upper right',
+              fontsize=6)
+    save(fig, R.args.out, name)
+    plt.close(fig)
+
+
 def naa_peak(fids, basis, points=2 ** 15):
     """Each processed scan's NAA singlet, the FID zero-filled to *points*: its position (ppm) and
     its linewidth (Hz): twice the half width at half height on the upfield side, where no other
@@ -2334,6 +2362,7 @@ def fig_grid(R):
     R.args.out = os.path.join(out, 'showcase')
     paper_pipeline(R, 'pipeline')
     paper_coverage(R, 'coverage')
+    paper_spectra(R, 'spectra')
     grid_headline(R, 'headline')
     R.args.out = os.path.join(out, 'gallery')
     paper_gallery(R, 'modules')
